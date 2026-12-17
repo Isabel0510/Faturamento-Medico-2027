@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.1-2027"
+VERSAO = "5.2-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2404,7 +2404,7 @@ def render_historico():
 # ============================================================
 COLUNAS_INCONSISTENCIAS = [
     "Gravidade", "Tipo", "Arquivo", "Parte", "Aba", "Linha do Excel",
-    "Profissional", "CRM", "Tipo de serviço", "Serviço", "Detalhe", "Ação recomendada"
+    "Profissional", "CRM", "Tipo de serviço", "Serviço", "Informado no relatório", "Referência / correção", "Detalhe", "Ação recomendada"
 ]
 CAMPOS_PRODUCAO = ["Plantoes","Consultas","Procedimentos","Exames","Interconsultas","Pacotes","Horas","Meses","Dias"]
 
@@ -2424,9 +2424,22 @@ def conferir_inconsistencias(item, base):
     auditoria = auditar_medicos(dados, base)
     ocorrencias = []
     nomes_base = set(base["nome_chave"].astype(str))
+    nomes_por_crm={}; crms_por_nome={}
+    for b in base.to_dict("records"):
+        n=normalizar_texto(b.get("Profissional",""))
+        c=chave_crm(b.get("CRM",""))
+        if n and c:
+            nomes_por_crm.setdefault(c,set()).add(str(b["Profissional"]).strip())
+            crms_por_nome.setdefault(n,set()).add(str(b["CRM"]).strip())
     corretos = 0
 
-    def registrar(gravidade, tipo, detalhe, acao, linha=None):
+    def referencia_cadastro(valores,sem_ref="Sem referência na base"):
+        valores=sorted({str(v).strip() for v in valores if str(v).strip()})
+        if not valores: return sem_ref
+        if len(valores)==1: return valores[0]
+        return "Possíveis: "+" / ".join(valores)
+
+    def registrar(gravidade, tipo, detalhe, acao, linha=None, informado="", referencia="", observacao=""):
         linha = linha or {}
         ocorrencias.append({
             "Gravidade": gravidade, "Tipo": tipo, "Arquivo": arquivo, "Parte": parte,
@@ -2435,6 +2448,9 @@ def conferir_inconsistencias(item, base):
             "CRM": linha.get("CRM no relatório", linha.get("CRM","")),
             "Tipo de serviço": categoria_servico(linha.get("Tipo","")) if linha.get("Servico") or linha.get("Tipo") in CAMPOS_PRODUCAO else "Geral / cadastro",
             "Serviço": linha.get("Servico",""),
+            "Informado no relatório": informado,
+            "Referência / correção": referencia,
+            "Observação curta": observacao,
             "Detalhe": detalhe, "Ação recomendada": acao
         })
 
@@ -2445,24 +2461,39 @@ def conferir_inconsistencias(item, base):
         if not crm_valido(crm):
             registrar("Crítico", "CRM ausente ou inválido",
                       f"CRM informado: {crm or 'não preenchido'}.",
-                      "Corrija o CRM no relatório original e envie novamente.", r)
+                      "Corrija o CRM no relatório original e envie novamente.", r,
+                      informado=crm or "Não preenchido",
+                      referencia=referencia_cadastro(crms_por_nome.get(normalizar_texto(nome),set())),
+                      observacao="CRM inválido; confirme o cadastro.")
         elif situacao == "CRM divergente para nome":
             registrar("Crítico", "CRM divergente",
                       f"O nome consta na base com outro CRM ({referencia}).",
-                      "Confirme a identificação do médico e corrija o relatório ou a base autorizada.", r)
+                      "Confirme a identificação do médico e corrija o relatório ou a base autorizada.", r,
+                      informado=crm or "Não preenchido",
+                      referencia=referencia_cadastro(crms_por_nome.get(normalizar_texto(nome),set())),
+                      observacao="CRM cadastrado para este nome.")
         elif situacao == "Nome divergente para CRM":
             if normalizar_texto(nome) in nomes_base:
                 registrar("Crítico", "CRM associado a outro nome",
                           f"O CRM consta na base para {referencia}; o nome informado também está cadastrado.",
-                          "Verifique a associação do CRM ao profissional e corrija a origem.", r)
+                          "Verifique a associação do CRM ao profissional e corrija a origem.", r,
+                          informado=f"{nome} · CRM {crm}",
+                          referencia="CRM informado → "+referencia_cadastro(nomes_por_crm.get(chave_crm(crm),set()))+"; Nome informado → CRM "+referencia_cadastro(crms_por_nome.get(normalizar_texto(nome),set())),
+                          observacao="Conflito de identificação; não corrigir automaticamente.")
             else:
                 registrar("Atenção", "Nome divergente",
                           f"Possível diferença de grafia. Referência da base: {referencia}.",
-                          "Confira o nome e o CRM antes de prosseguir.", r)
+                          "Confira o nome e o CRM antes de prosseguir.", r,
+                          informado=nome,
+                          referencia=referencia_cadastro(nomes_por_crm.get(chave_crm(crm),set())),
+                          observacao="Nome cadastrado para o CRM; confirmar grafia.")
         elif situacao == "Não localizado na base":
             registrar("Atenção", "Profissional não localizado na base",
                       "Nome e CRM não foram localizados na base interna.",
-                      "Confirme o cadastro do médico antes de prosseguir.", r)
+                      "Confirme o cadastro do médico antes de prosseguir.", r,
+                      informado=f"{nome} · CRM {crm}",
+                      referencia="Sem referência na base",
+                      observacao="Conferir cadastro do profissional.")
         elif situacao == "Coincidente na base":
             corretos += 1
         else:
@@ -2484,7 +2515,8 @@ def conferir_inconsistencias(item, base):
     if valor_lancamento <= 0:
         registrar("Crítico","Valor total não positivo",
                   f"Valor identificado: {formatar_moeda(valor_lancamento)}.",
-                  "Verifique a planilha e a origem do valor; o sistema não registra valor total zero ou negativo.")
+                  "Verifique a planilha e a origem do valor; o sistema não registra valor total zero ou negativo.",
+                  informado=formatar_moeda(valor_lancamento),referencia="Não determinável",observacao="Valor total deve ser positivo.")
 
     # A verificação matemática é independente do total bruto da atividade.
     # Divergências só bloqueiam se os componentes forem comparáveis.
@@ -2504,13 +2536,14 @@ def conferir_inconsistencias(item, base):
             if not str(r.get("Codigo","") or "").strip():
                 registrar("Atenção","Código não identificado",
                           f"Atividade: {r.get('Servico') or 'sem descrição'}.",
-                          "Confirme a identificação do procedimento.",r)
+                          "Confirme a identificação do procedimento.",r,informado="Código não preenchido",referencia="Confirmar código do serviço",observacao="Código não identificado.")
             if q <= 0 or un <= 0:
                 cobertura = False
                 problemas_preco += 1
                 registrar("Atenção","Quantidade ou valor unitário não conferível",
                           f"Quantidade: {q}; valor unitário: {formatar_moeda(un)}.",
-                          "Confira o lançamento, a unidade de medida e o valor na origem.",r)
+                          "Confira o lançamento, a unidade de medida e o valor na origem.",r,
+                          informado=f"Qtd. {q} · {formatar_moeda(un)}",referencia="Não determinável",observacao="Quantidade ou valor unitário inválido.")
                 continue
             calculado = q * un
             bruto_calculado += calculado
@@ -2518,7 +2551,8 @@ def conferir_inconsistencias(item, base):
             if bruto > 0 and abs(bruto-calculado.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)) > Decimal(".02"):
                 registrar("Crítico","Cálculo da atividade divergente",
                           f"Informado: {formatar_moeda(bruto)}; quantidade × unitário: {formatar_moeda(calculado)}.",
-                          "Corrija o valor, a quantidade ou a fórmula original.",r)
+                          "Corrija o valor, a quantidade ou a fórmula original.",r,
+                          informado=formatar_moeda(bruto),referencia=formatar_moeda(calculado.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)),observacao="Resultado de quantidade × valor unitário.")
 
     # Cobertura: todas as categorias precisam coincidir, para não bloquear um
     # relatório somente porque o leitor não encontrou algumas atividades.
@@ -2532,7 +2566,10 @@ def conferir_inconsistencias(item, base):
         if diferenca > Decimal(".02"):
             registrar("Crítico","Valor total divergente",
                       f"Bruto informado: {formatar_moeda(informado)}; soma independente: {formatar_moeda(calculado_total)}; diferença: {formatar_moeda(diferenca)}.",
-                      "Confira as fórmulas, as quantidades e os valores unitários do relatório.")
+                      "Confira as fórmulas, as quantidades e os valores unitários do relatório.",
+                      informado=formatar_moeda(informado),
+                      referencia=(formatar_moeda(calculado_total) if calculado_total==bruto_por_atividade else formatar_moeda(calculado_total)+" / "+formatar_moeda(bruto_por_atividade)+" (arredondamento)"),
+                      observacao="Soma independente dos valores brutos.")
     elif not cobertura:
         registrar("Atenção","Conferência financeira parcial",
                   "Nem todas as atividades ou valores unitários puderam ser comparados com os totais.",
@@ -2546,7 +2583,10 @@ def conferir_inconsistencias(item, base):
         if crms and len(nomes)>1:
             registrar("Atenção","Mesmo CRM com grafias diferentes",
                       "O mesmo identificador médico aparece com mais de uma grafia no relatório.",
-                      "Confirme se os registros se referem ao mesmo profissional.",grupo.iloc[0].to_dict())
+                      "Confirme se os registros se referem ao mesmo profissional.",grupo.iloc[0].to_dict(),
+                      informado=" / ".join(sorted(set(str(n) for n in grupo["Profissional"]))),
+                      referencia=referencia_cadastro(set().union(*(nomes_por_crm.get(c,set()) for c in crms))),
+                      observacao="Mesmo CRM em nomes diferentes; confirmar identidade.")
 
     return {"resumo":resumo, "corretos":corretos, "ocorrencias":ocorrencias,
             "cobertura_financeira":cobertura}
@@ -2607,8 +2647,8 @@ def mostrar_central(resultados):
         resultado=filtro_ocorrencias(ocorrencias,grav,tipo,categoria)
         st.caption(f"Exibindo {len(resultado)} de {len(ocorrencias)} ocorrências. Os filtros não alteram a validação.")
         if resultado:
-            visivel=pd.DataFrame([{"Gravidade":r["Gravidade"],"Ocorrência":r["Tipo"],"Parte":r.get("Parte",""),"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),"Serviço":r.get("Serviço",""),"Observação":observacao_curta(r),"Linha":r.get("Linha do Excel","")} for r in resultado])
-            st.dataframe(visivel,hide_index=True,use_container_width=True,height=min(420,38+35*len(visivel)),column_config={"Observação":st.column_config.TextColumn(width="large"),"Serviço":st.column_config.TextColumn(width="medium")})
+            visivel=pd.DataFrame([{"Gravidade":r["Gravidade"],"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),"Informado no relatório":r.get("Informado no relatório") or "—","Referência / correção":r.get("Referência / correção") or "Conferência manual","Ocorrência":r["Tipo"],"Serviço":r.get("Serviço",""),"Observação":observacao_curta(r),"Parte":r.get("Parte",""),"Linha":r.get("Linha do Excel","")} for r in resultado])
+            st.dataframe(visivel,hide_index=True,use_container_width=True,height=min(420,38+35*len(visivel)),column_config={"Profissional":st.column_config.TextColumn(width="medium"),"CRM":st.column_config.TextColumn(width="small"),"Informado no relatório":st.column_config.TextColumn(width="medium"),"Referência / correção":st.column_config.TextColumn(width="medium"),"Observação":st.column_config.TextColumn(width="medium"),"Serviço":st.column_config.TextColumn(width="medium")})
         else:
             st.info("Nenhuma ocorrência corresponde aos filtros.")
         df=pd.DataFrame(ocorrencias,columns=COLUNAS_INCONSISTENCIAS)
@@ -3024,7 +3064,7 @@ def conferir_precos_publicados(item,versoes):
         k=chave_atividade_preco(r)
         if k in vistos: continue
         vistos.add(k)
-        por_versao=[]; identidades_versao=[]; referencias=[]; ambiguo=False; unidades_inferidas=set(); codigos_divergentes=False
+        por_versao=[]; identidades_versao=[]; referencias=[]; ambiguo=False; unidades_inferidas=set(); codigos_divergentes=False; codigos_oficiais=set()
         falhas=[leitura_indisponivel_municipio(v,item["municipio"]) for v in versoes]
         for v,registros_locais in zip(versoes,registros_municipio):
             registros=candidatos_servico_oficial(registros_locais,s,u)
@@ -3033,6 +3073,7 @@ def conferir_precos_publicados(item,versoes):
             identidades_versao.append(identidades)
             por_versao.append({Decimal(x["valor"]) for x in registros})
             referencias.append(" / ".join(sorted({f'{x["descricao"]} · {x["tipo"]} · {x["unidade"]} (pág. {x["pagina"]})'+(f' · Código oficial {x["codigo"]}' if x.get("codigo") else "") for x in registros})))
+            codigos_oficiais.update(str(x["codigo"]) for x in registros if x.get("codigo"))
             if codigo and any(x.get("codigo") and chave_tabela(x["codigo"])!=chave_tabela(codigo) for x in registros):
                 codigos_divergentes=True
             unidades_inferidas.update(x["unidade"] for x in registros if chave_tabela(x["unidade"])!=chave_tabela(u))
@@ -3083,7 +3124,17 @@ def conferir_precos_publicados(item,versoes):
         resultados.append(linha)
         if not situacao.startswith("Valor coincidente") or unidades_inferidas:
             tipo="Unidade do plantão a confirmar" if situacao.startswith("Valor coincidente") else "Tabela oficial"
-            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Tipo de serviço":categoria_servico(r.get("Tipo","")),"Serviço":s,"Observação curta":nota_curta or situacao,"Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else ("Confira os quantitativos por mês e as versões oficiais antes de registrar. Nenhum valor será corrigido automaticamente." if multi_mes else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática.")})
+            informado_alerta=formatar_moeda(valor)
+            ref_alerta=linha["Valor oficial"] if linha["Valor oficial"]!="—" else "Sem referência localizada"
+            if tipo=="Unidade do plantão a confirmar":
+                informado_alerta=u
+                ref_alerta=" / ".join(sorted(unidades_inferidas))+" (confirmar duração)"
+            elif situacao.startswith("Código do relatório"):
+                informado_alerta=codigo or "Não preenchido"
+                ref_alerta=" / ".join(sorted(codigos_oficiais)) or "Sem referência localizada"
+            elif problemas or any(falhas) or ambiguo or not all(por_versao) or houve_reajuste or any(z!=identidades_versao[0] for z in identidades_versao):
+                if ref_alerta!="Sem referência localizada": ref_alerta+=" (conferir vigência/unidade)"
+            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Tipo de serviço":categoria_servico(r.get("Tipo","")),"Serviço":s,"Informado no relatório":informado_alerta,"Referência / correção":ref_alerta,"Observação curta":nota_curta or situacao,"Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else ("Confira os quantitativos por mês e as versões oficiais antes de registrar. Nenhum valor será corrigido automaticamente." if multi_mes else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática.")})
     return resultados,ocorrencias
 
 
@@ -3296,7 +3347,7 @@ def render_validacao():
             c["precos_oficiais"]=precos
             c["ocorrencias"].extend(alertas_precos)
             if not versoes or not precos:
-                c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Tabela oficial não conferida","Arquivo":a["arquivo"],"Parte":a["parte"],"Aba":"","Linha do Excel":"","Profissional":"","CRM":"","Detalhe":"Não foi possível conferir os preços oficiais do período.","Ação recomendada":"Consulte as publicações manualmente antes de registrar."})
+                c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Tabela oficial não conferida","Arquivo":a["arquivo"],"Parte":a["parte"],"Aba":"","Linha do Excel":"","Profissional":"","CRM":"","Informado no relatório":"—","Referência / correção":"Publicação indisponível","Observação curta":"Consultar tabela oficial.","Detalhe":"Não foi possível conferir os preços oficiais do período.","Ação recomendada":"Consulte as publicações manualmente antes de registrar."})
     except Exception as erro:
         st.error(f"Não foi possível concluir a validação: {erro}")
         return
