@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.6.1-2027"
+VERSAO = "4.7-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2765,39 +2765,89 @@ def comparar_versoes_municipio(versoes,municipio):
         linhas.append(linha)
     return linhas
 
+def tipo_dia_oficial(t):
+    """Equivalências textuais restritas; não confunde feriado com fim de semana."""
+    t=chave_tabela(t)
+    if t in ("dias de semana","dias da semana","dia de semana","dias uteis","dia util"):
+        return "dias uteis"
+    if t in ("fim de semana","fins de semana","final de semana","finais de semana"):
+        return "final de semana"
+    return t
+
+def separar_dia_servico(s):
+    """Separa somente qualificadores inequívocos no final da descrição."""
+    s=chave_servico_oficial(s)
+    m=re.fullmatch(r"(.+?) (dias de semana|dias da semana|dia de semana|dias uteis|dia util|finais de semana|final de semana|fins de semana|fim de semana)",s)
+    return (m[1],tipo_dia_oficial(m[2])) if m else (s,"")
+
+def candidatos_servico_oficial(registros,s,u):
+    desc=chave_servico_oficial(s)
+    base,dia=separar_dia_servico(s)
+    unidade=chave_tabela(u)
+    candidatos=[]
+    for x in registros:
+        unidade_ref=chave_tabela(x["unidade"])
+        # PLANTÃO sem duração só é compatível com unidades de plantão.
+        # Todas as durações candidatas ficam na lista; jamais escolher pelo preço.
+        if unidade!=unidade_ref and not (unidade=="plantao" and re.fullmatch(r"plantao [0-9]+ ?(?:h|horas?)",unidade_ref)):
+            continue
+        desc_ref=chave_servico_oficial(x["descricao"])
+        if desc==desc_ref or (dia and base==desc_ref and tipo_dia_oficial(x["tipo"])==dia):
+            candidatos.append(x)
+    return candidatos
+
 def conferir_precos_publicados(item,versoes):
-    # Conferência não bloqueante: descrição/medida podem ser abreviadas no Excel.
-    # Não usa o preço para escolher entre serviços diferentes.
+    # Não usa preço para identificar o serviço, não identifica códigos por inferência.
     ocorrencias=[]; resultados=[]; vistos=set()
     if not versoes:
         return resultados,ocorrencias
     municipio=chave_tabela(item["municipio"])
+    registros_municipio=[[x for x in v["registros"] if chave_tabela(x["municipio"])==municipio] for v in versoes]
     for r in item["atividades"].to_dict("records"):
         s=str(r.get("Servico","")); u=str(r.get("Unidade de medida","")); valor=moeda_decimal(r.get("Valor unitario"))
-        k=(s,u,valor)
+        codigo=str(r.get("Codigo",""))
+        k=(codigo,s,u,valor)
         if k in vistos: continue
         vistos.add(k)
-        por_versao=[]; ambiguo=False
-        for v in versoes:
-            registros=[x for x in v["registros"] if chave_tabela(x["municipio"])==municipio and chave_servico_oficial(x["descricao"])==chave_servico_oficial(s) and chave_tabela(x["unidade"])==chave_tabela(u)]
-            identidades={(chave_tabela(x["descricao"]),chave_tabela(x["tipo"]),chave_tabela(x["unidade"])) for x in registros}
+        por_versao=[]; identidades_versao=[]; referencias=[]; ambiguo=False; unidades_inferidas=set()
+        for v,registros_locais in zip(versoes,registros_municipio):
+            registros=candidatos_servico_oficial(registros_locais,s,u)
+            identidades={(chave_tabela(x["descricao"]),tipo_dia_oficial(x["tipo"]),chave_tabela(x["unidade"])) for x in registros}
             if len(identidades)>1 or len({x["valor"] for x in registros})>1: ambiguo=True
+            identidades_versao.append(identidades)
             por_versao.append({Decimal(x["valor"]) for x in registros})
-        if valor<=0 or ambiguo or not all(por_versao):
-            situacao="Conferência manual — serviço/unidade ausente ou ambíguo"
+            referencias.append(" / ".join(sorted({f'{x["tipo"]} · {x["unidade"]} (pág. {x["pagina"]})' for x in registros})))
+            unidades_inferidas.update(x["unidade"] for x in registros if chave_tabela(x["unidade"])!=chave_tabela(u))
+        if valor<=0:
+            situacao="Conferência manual — valor unitário não identificado"
+        elif ambiguo:
+            situacao="Conferência manual — mais de um serviço, tipo ou unidade compatível"
+        elif not any(por_versao):
+            situacao="Conferência manual — serviço/unidade não localizado nas versões"
+        elif not all(por_versao):
+            situacao="Serviço localizado apenas em parte das publicações — confirmar vigência"
+        elif any(z!=identidades_versao[0] for z in identidades_versao):
+            situacao="Descrição, tipo ou unidade mudou entre publicações — confirmar vigência"
         elif any(p!=por_versao[0] for p in por_versao):
             situacao="Alteração de valor entre publicações — confirmar vigência"
         elif all(valor in p for p in por_versao):
             situacao="Valor coincidente em todas as versões encontradas"
         else:
             situacao="Valor diferente em todas as versões encontradas"
-        linha={"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao}
-        for i,(v,p) in enumerate(zip(versoes,por_versao)):
+        observacao=""
+        if unidades_inferidas:
+            observacao="Relatório informa "+u+" sem duração; unidade(s) oficial(is): "+", ".join(sorted(unidades_inferidas))+". Confirme a duração efetivamente realizada."
+        linha={"Código do relatório":codigo,"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao}
+        for i,(v,p,ref) in enumerate(zip(versoes,por_versao,referencias)):
             linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_moeda(x) for x in sorted(p)) if p else "Não localizado"
+            linha[f'Referência {i+1}']=ref or "—"
+        linha["Observação"]=observacao
         resultados.append(linha)
-        if not situacao.startswith("Valor coincidente"):
-            ocorrencias.append({"Gravidade":"Atenção","Tipo":"Tabela oficial","Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}","Ação recomendada":"Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática."})
+        if not situacao.startswith("Valor coincidente") or unidades_inferidas:
+            tipo="Unidade do plantão a confirmar" if situacao.startswith("Valor coincidente") else "Tabela oficial"
+            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática."})
     return resultados,ocorrencias
+
 
 def mostrar_publicacoes(versoes,municipio):
     if not versoes:
