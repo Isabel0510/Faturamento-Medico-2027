@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.8-2027"
+VERSAO = "4.9-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2895,6 +2895,12 @@ def separar_dia_servico(s):
     m=re.fullmatch(r"(.+?) (dias de semana|dias da semana|dia de semana|dias uteis|dia util|finais de semana|final de semana|fins de semana|fim de semana)",s)
     return (m[1],tipo_dia_oficial(m[2])) if m else (s,"")
 
+def chave_descricao_consulta(s):
+    """Equivale a descrição curta e a descrição de atendimento da mesma consulta.
+    Não remove especialidades, subtipos, condições ou procedimentos.
+    """
+    return re.sub(r"^(?:atendimento em|consulta em)\s+","",chave_servico_oficial(s))
+
 def candidatos_servico_oficial(registros,s,u):
     desc=chave_servico_oficial(s)
     base,dia=separar_dia_servico(s)
@@ -2907,7 +2913,12 @@ def candidatos_servico_oficial(registros,s,u):
         if unidade!=unidade_ref and not (unidade=="plantao" and re.fullmatch(r"plantao [0-9]+ ?(?:h|horas?)",unidade_ref)):
             continue
         desc_ref=chave_servico_oficial(x["descricao"])
-        if desc==desc_ref or (dia and base==desc_ref and tipo_dia_oficial(x["tipo"])==dia):
+        # Consulta e unidade idêntica: especialidade abreviada versus
+        # "ATENDIMENTO EM ..." ou "CONSULTA EM ...", sem aproximação por palavras.
+        consulta_equivalente=(unidade=="consulta" and unidade_ref=="consulta"
+                              and bool(chave_descricao_consulta(s))
+                              and chave_descricao_consulta(s)==chave_descricao_consulta(x["descricao"]))
+        if desc==desc_ref or consulta_equivalente or (dia and base==desc_ref and tipo_dia_oficial(x["tipo"])==dia):
             candidatos.append(x)
     return candidatos
 
@@ -2932,7 +2943,7 @@ def conferir_precos_publicados(item,versoes):
             if len(identidades)>1 or len({x["valor"] for x in registros})>1: ambiguo=True
             identidades_versao.append(identidades)
             por_versao.append({Decimal(x["valor"]) for x in registros})
-            referencias.append(" / ".join(sorted({f'{x["tipo"]} · {x["unidade"]} (pág. {x["pagina"]})'+(f' · Código oficial {x["codigo"]}' if x.get("codigo") else "") for x in registros})))
+            referencias.append(" / ".join(sorted({f'{x["descricao"]} · {x["tipo"]} · {x["unidade"]} (pág. {x["pagina"]})'+(f' · Código oficial {x["codigo"]}' if x.get("codigo") else "") for x in registros})))
             if codigo and any(x.get("codigo") and chave_tabela(x["codigo"])!=chave_tabela(codigo) for x in registros):
                 codigos_divergentes=True
             unidades_inferidas.update(x["unidade"] for x in registros if chave_tabela(x["unidade"])!=chave_tabela(u))
