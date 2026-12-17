@@ -75,8 +75,7 @@ function localizar(sh,ref){
 }
 function sumarizar(ativos,medicos,ref){
   const rs=ativos.filter(r=>grupo(r,ref)), ids=new Set(rs.map(r=>r.id));
-  const formulas=rs.map(r=>moeda(Number(r.valor_total)).toFixed(2));
-  const s={formula:formulas.length?"="+formulas.join("+"):"",valor_total:moeda(rs.reduce((a,r)=>a+Number(r.valor_total),0))};
+  const formulas=rs.map(r=>moeda(Number(r.valor_total)).toFixed(2));const formulas=rs.map(r=>moeda(Number(r.valor_total)).toFixed(2).replace(".",","));  const s={formula:formulas.length?"="+formulas.join("+"):"",valor_total:moeda(rs.reduce((a,r)=>a+Number(r.valor_total),0))};
   for(const k of MET.slice(1)) s[k]=Math.round(rs.reduce((a,r)=>a+Number(r[k]),0)*1000000)/1000000;
   const chaves=medicos.filter(m=>ids.has(m.id)).map(m=>txt(m.crm_id)).filter(Boolean);
   const estados=new Map();
