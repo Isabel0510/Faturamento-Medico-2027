@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.4-2027"
+VERSAO = "4.5-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2563,7 +2563,7 @@ def mostrar_central(resultados):
     alertas = sum(r["Gravidade"]=="Atenção" for r in ocorrencias)
     corretos = sum(item["corretos"] for item in resultados)
     st.subheader("Central de inconsistências")
-    st.caption("Conferência cadastral com a base interna e conferência matemática dos dados reconhecidos.")
+    st.caption("Conferência cadastral, matemática e comparação assistida com as tabelas oficiais.")
     c1,c2,c3=st.columns(3)
     c1.metric("Linhas cadastrais coincidentes",corretos)
     c2.metric("Alertas de atenção",alertas)
@@ -2586,12 +2586,241 @@ def mostrar_central(resultados):
     return criticos,alertas
 
 
+import re, unicodedata
+from collections import Counter
+from decimal import Decimal
+def chave_tabela(s):
+    return ' '.join(re.sub(r'[^a-z0-9]+',' ',unicodedata.normalize('NFKD',str(s)).encode('ascii','ignore').decode().lower()).split())
+
+def ler_pdf_oficial(conteudo):
+    import fitz
+    with fitz.open(stream=conteudo,filetype="pdf") as doc:
+        capa=doc[0].get_text(sort=True)
+        m=re.search(r'(?m)^\s*(\d+)\s+([\d.]+)\s+(\d{2}/\d{2}/\d{4})\s*$',capa)
+        if not m: raise ValueError("Capa da tabela não reconhecida.")
+        n,quant,data=int(m[1]),int(m[2].replace('.','')),m[3]
+        indice={}
+        inicio=1
+        for i in range(1,min(len(doc),12)):
+            txt=doc[i].get_text(sort=True)
+            achados=re.findall(r'Tabela\s+(\d{2,3})\s+([^\n]+?)\s+(\d+)\s*(?=Tabela\s+\d|\n|$)',txt)
+            if not achados: break
+            for num,nome,total in achados:
+                indice[chave_tabela(nome)]=(nome.strip(),int(total))
+            inicio=i+1
+            if len(indice)==n: break
+        if len(indice)!=n or sum(x[1] for x in indice.values())!=quant:
+            raise ValueError(f"Índice incompleto: {len(indice)}/{n} tabelas.")
+        resultados=[]; atual=None; registro=None
+        def fechar():
+            nonlocal registro
+            if registro:
+                if not all(registro[k] for k in ('descricao','tipo','unidade','valor')):
+                    raise ValueError(f"Linha incompleta na página {registro['pagina']}.")
+                resultados.append(registro); registro=None
+        for i in range(inicio,len(doc)):
+            pg=doc[i]
+            if abs(pg.rect.width-842)>3 or abs(pg.rect.height-595)>3:
+                raise ValueError("Dimensões do PDF não reconhecidas.")
+            linhas=[]
+            for w in sorted(pg.get_text('words'),key=lambda w:(w[1],w[0])):
+                if w[1]>554: continue
+                if not linhas or abs(w[1]-linhas[-1][0])>2:
+                    linhas.append([w[1],[w]])
+                else: linhas[-1][1].append(w)
+            dentro=atual is not None
+            for y,palavras in linhas:
+                palavras.sort(key=lambda w:w[0])
+                s=' '.join(w[4] for w in palavras)
+                titulo=' '.join(w[4] for w in palavras if 125<=w[0]<480)
+                if chave_tabela(titulo) in indice and not 'R$' in s:
+                    fechar(); atual=chave_tabela(titulo); dentro=False; continue
+                if "TIPODESERVIÇO" in re.sub(r"\s+","",s).upper() and "MEDIDA" in re.sub(r"\s+","",s).upper():
+                    fechar(); dentro=True; continue
+                if not dentro: continue
+                if 'Tabela de Serviços Médicos para' in s:
+                    fechar(); dentro=False; continue
+                colunas=[' '.join(w[4] for w in palavras if a<=w[0]<b) for a,b in [(0,475),(475,605),(605,735),(735,842)]]
+                valor=re.fullmatch(r'R\$\s*([\d.]+,\d{2})',colunas[3])
+                if valor:
+                    fechar()
+                    if atual is None: raise ValueError(f"Município não identificado na página {i+1}.")
+                    registro=dict(municipio=indice[atual][0],descricao=colunas[0],tipo=colunas[1],unidade=colunas[2],valor=str(Decimal(valor[1].replace('.','').replace(',','.'))),pagina=i+1)
+                elif registro and any(colunas[:3]):
+                    if colunas[3]: raise ValueError(f"Valor inválido página {i+1}: {s}")
+                    for k,c in zip(('descricao','tipo','unidade'),colunas):
+                        if c: registro[k]+=' '+c
+            fechar()
+        cont=Counter(chave_tabela(r['municipio']) for r in resultados)
+        diverg=[(a,b,cont[k]) for k,(a,b) in indice.items() if cont[k]!=b]
+        if diverg or len(resultados)!=quant:
+            raise ValueError(f"Extração incompleta: {len(resultados)}/{quant}; {diverg[:8]}")
+        return dict(data=data,tabelas=n,servicos=quant,registros=resultados)
+
+from urllib.parse import urlparse,urljoin
+from html.parser import HTMLParser
+from html import unescape
+from datetime import datetime
+
+ICISMEP_SITE="https://icismep.mg.gov.br"
+MESES_OFICIAIS=("janeiro","fevereiro","março","abril","maio","junho","julho","agosto","setembro","outubro","novembro","dezembro")
+def url_oficial(url):
+    p=urlparse(url)
+    if p.scheme!="https" or p.hostname not in ("icismep.mg.gov.br","www.icismep.mg.gov.br") or p.username or p.password or p.port not in (None,443):
+        raise ValueError("Endereço externo não autorizado.")
+    return url
+
+class LinksPDF(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.links=[]
+    def handle_starttag(self,tag,attrs):
+        if tag=="a":
+            a=dict(attrs); href=a.get("href","")
+            if urlparse(href).path.lower().endswith(".pdf"):
+                self.links.append(href)
+
+def obter_oficial(url,limite=20_000_000,params=None):
+    # Nunca transmite conteúdo do relatório ao site oficial.
+    with requests.get(url_oficial(url),params=params,timeout=(10,60),stream=True,allow_redirects=False,headers={"User-Agent":"Faturamento-Medico-ICISMEP/2027"}) as r:
+        r.raise_for_status()
+        if r.status_code!=200: raise ValueError("Resposta inesperada do site oficial.")
+        partes=[]; tamanho=0
+        for bloco in r.iter_content(65536):
+            tamanho+=len(bloco)
+            if tamanho>limite: raise ValueError("Arquivo oficial excede o limite de leitura.")
+            partes.append(bloco)
+        return b"".join(partes),r.headers
+
+def descobrir_publicacoes(competencia):
+    mes,ano=competencia.split("/")
+    nome=MESES_OFICIAIS[int(mes)-1]
+    prefixo=chave_tabela("Tabela de Serviços Médicos para Municípios/Territorialidades Conveniadas")
+    consulta=f"{nome} {ano}"; paginas=1; itens=[]; pagina=1
+    while pagina<=paginas:
+        b,h=obter_oficial(ICISMEP_SITE+"/wp-json/wp/v2/tabela",params={"search":consulta,"per_page":100,"page":pagina,"_fields":"id,slug,link,title"})
+        lote=json.loads(b); 
+        if not isinstance(lote,list): raise ValueError("Catálogo oficial em formato inesperado.")
+        paginas=int(h.get("X-WP-TotalPages","0"))
+        if paginas>30: raise ValueError("Catálogo excedeu o limite de busca.")
+        if paginas==0 and lote: raise ValueError("Paginação oficial não identificada.")
+        itens.extend(lote); pagina+=1
+    if len(itens)!=int(h.get("X-WP-Total","-1")): raise ValueError("Busca oficial incompleta.")
+    versoes=[]
+    for item in itens:
+        titulo=unescape(item["title"]["rendered"]); c=chave_tabela(titulo)
+        if not c.startswith(prefixo): continue
+        if not re.search(r'\b'+re.escape(chave_tabela(nome))+r'(?: de)? '+re.escape(ano)+r'\b',c): continue
+        versoes.append(dict(titulo=titulo,link=url_oficial(item["link"])))
+    if len({v['link'] for v in versoes})!=len(versoes): raise ValueError("Publicações repetidas no catálogo.")
+    return versoes
+
+@st.cache_data(ttl=1800,show_spinner=False,max_entries=18)
+def consultar_tabelas_oficiais(competencia):
+    publicacoes=descobrir_publicacoes(competencia)
+    versoes=[]
+    for p in publicacoes:
+        html,_=obter_oficial(p["link"],limite=4_000_000)
+        parser=LinksPDF(); parser.feed(html.decode("utf-8",errors="replace"))
+        links=list(dict.fromkeys(urljoin(p["link"],l) for l in parser.links))
+        if len(links)!=1: raise ValueError(f"PDF não identificado de forma única: {p['titulo']}")
+        pdf,_=obter_oficial(links[0])
+        if not pdf.startswith(b"%PDF-"): raise ValueError("O documento oficial não é PDF.")
+        v=ler_pdf_oficial(pdf); v.update(p,pdf=links[0],hash=hashlib.sha256(pdf).hexdigest())
+        versoes.append(v)
+    return sorted(versoes,key=lambda v:datetime.strptime(v["data"],"%d/%m/%Y"))
+
+def chave_servico_oficial(s):
+    s=chave_tabela(s)
+    return re.sub(r'^servicos atividades realizadas por profissional medico(?: especialista)?\s+','',s)
+
+def comparar_versoes_municipio(versoes,municipio):
+    mapas=[]
+    for v in versoes:
+        mapa={}
+        for r in v["registros"]:
+            if chave_tabela(r["municipio"])!=chave_tabela(municipio): continue
+            k=(r["descricao"],r["tipo"],r["unidade"])
+            mapa.setdefault(k,set()).add(r["valor"])
+        mapas.append(mapa)
+    linhas=[]
+    for k in sorted(set().union(*(m.keys() for m in mapas))):
+        valores=[m.get(k,set()) for m in mapas]
+        if all(x==valores[0] for x in valores): continue
+        linha={"Serviço":k[0],"Tipo":k[1],"Unidade":k[2]}
+        for i,(v,val) in enumerate(zip(versoes,valores)):
+            linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_moeda(x) for x in sorted(val)) if val else "Não localizado"
+        linhas.append(linha)
+    return linhas
+
+def conferir_precos_publicados(item,versoes):
+    # Conferência não bloqueante: descrição/medida podem ser abreviadas no Excel.
+    # Não usa o preço para escolher entre serviços diferentes.
+    ocorrencias=[]; resultados=[]; vistos=set()
+    if not versoes:
+        return resultados,ocorrencias
+    municipio=chave_tabela(item["municipio"])
+    for r in item["atividades"].to_dict("records"):
+        s=str(r.get("Servico","")); u=str(r.get("Unidade de medida","")); valor=moeda_decimal(r.get("Valor unitario"))
+        k=(s,u,valor)
+        if k in vistos: continue
+        vistos.add(k)
+        por_versao=[]; ambiguo=False
+        for v in versoes:
+            registros=[x for x in v["registros"] if chave_tabela(x["municipio"])==municipio and chave_servico_oficial(x["descricao"])==chave_servico_oficial(s) and chave_tabela(x["unidade"])==chave_tabela(u)]
+            identidades={(chave_tabela(x["descricao"]),chave_tabela(x["tipo"]),chave_tabela(x["unidade"])) for x in registros}
+            if len(identidades)>1 or len({x["valor"] for x in registros})>1: ambiguo=True
+            por_versao.append({Decimal(x["valor"]) for x in registros})
+        if valor<=0 or ambiguo or not all(por_versao):
+            situacao="Conferência manual — serviço/unidade ausente ou ambíguo"
+        elif any(p!=por_versao[0] for p in por_versao):
+            situacao="Alteração de valor entre publicações — confirmar vigência"
+        elif all(valor in p for p in por_versao):
+            situacao="Valor coincidente em todas as versões encontradas"
+        else:
+            situacao="Valor diferente em todas as versões encontradas"
+        linha={"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao}
+        for i,(v,p) in enumerate(zip(versoes,por_versao)):
+            linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_moeda(x) for x in sorted(p)) if p else "Não localizado"
+        resultados.append(linha)
+        if not situacao.startswith("Valor coincidente"):
+            ocorrencias.append({"Gravidade":"Atenção","Tipo":"Tabela oficial","Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}","Ação recomendada":"Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática."})
+    return resultados,ocorrencias
+
+def mostrar_publicacoes(versoes,municipio):
+    if not versoes:
+        st.warning("Nenhuma publicação localizada para esta competência. Valores oficiais não conferidos.")
+        return
+    st.success(f"{len(versoes)} publicação(ões) localizada(s), com contagens do PDF conferidas.")
+    st.dataframe(pd.DataFrame([{"Versão":v["titulo"],"Data na capa":v["data"],"Serviços":v["servicos"],"PDF":v["pdf"]} for v in versoes]),hide_index=True,use_container_width=True,column_config={"PDF":st.column_config.LinkColumn("PDF oficial")})
+    if municipio:
+        alteracoes=comparar_versoes_municipio(versoes,municipio)
+        if alteracoes:
+            st.caption("Diferenças nas combinações de descrição, tipo e unidade entre publicações; não determinam, por si só, qual é aplicável.")
+            st.dataframe(pd.DataFrame(alteracoes),hide_index=True,use_container_width=True)
+        elif not any(chave_tabela(r["municipio"])==chave_tabela(municipio) for v in versoes for r in v["registros"]):
+            st.warning("Município/ente sem correspondência literal na tabela. Conferência manual.")
+        else:
+            st.info("Nenhuma alteração detectada entre as versões encontradas para o município.")
+
+
 def render_validacao():
     st.title("Validar e faturar relatórios")
     x,y=st.columns(2)
     municipio=x.selectbox("Município / ente",MUNICIPIOS,index=None,placeholder="Selecione a linha de destino")
     mes=y.selectbox("Competência", [f"{m:02d}/2027" for m in range(1,13)])
     arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True)
+    with st.expander("Tabelas oficiais ICISMEP · consulta e alterações"):
+        st.caption("Busca automática de todas as publicações da competência ao analisar os relatórios. A comparação não determina a vigência específica de cada serviço.")
+        if st.button("Testar consulta com dezembro/2026"):
+            try:
+                with st.spinner("Buscando e lendo os PDFs oficiais…"):
+                    st.session_state["teste_tabelas_2027"]=consultar_tabelas_oficiais("12/2026")
+            except Exception as e:
+                st.session_state.pop("teste_tabelas_2027",None)
+                st.error(f"Consulta de teste indisponível: {e}")
+        if "teste_tabelas_2027" in st.session_state:
+            st.caption("Demonstração histórica — não utilizada nos lançamentos de 2027.")
+            mostrar_publicacoes(st.session_state["teste_tabelas_2027"],municipio)
     configs=[]
     for idx,a in enumerate(arquivos or []):
         b=a.getvalue()
@@ -2615,11 +2844,18 @@ def render_validacao():
             st.error("O mesmo arquivo foi selecionado mais de uma vez.")
         else:
             resultados=[]
+            try:
+                with st.spinner("Consultando todas as publicações oficiais da competência…"):
+                    versoes=consultar_tabelas_oficiais(mes)
+                erro_tabela=""
+            except Exception as e:
+                versoes=[]; erro_tabela=str(e)
             for nome,b,h,parte,abas in configs:
                 try:
                     dados,atividades,diagnostico=processar_relatorio_cache(b,nome,tuple(abas),PARSER_VERSION)
                     if dados.empty: raise ValueError("Nenhum lançamento encontrado.")
                     item=dict(arquivo=nome,hash=h,municipio=municipio,competencia=mes,dados=dados,atividades=atividades,diagnostico=diagnostico,parte=parte,abas=tuple(abas))
+                    item.update(versoes_oficiais=versoes,erro_tabela=erro_tabela)
                     resultados.append(item)
                 except Exception as e: st.error(f"{nome}: {e}")
             if len(resultados)==len(configs): st.session_state["analises_2027"]=resultados
@@ -2632,6 +2868,16 @@ def render_validacao():
     except Exception as e: st.error(f"Base médica indisponível: {e}"); return
     try:
         conferencias=[conferir_inconsistencias(a,base) for a in analises]
+        versoes=analises[0].get("versoes_oficiais",[])
+        with st.expander("Publicações oficiais e alterações do município",expanded=True):
+            if analises[0].get("erro_tabela"): st.warning("Consulta oficial incompleta: "+analises[0]["erro_tabela"])
+            mostrar_publicacoes(versoes,municipio)
+        for a,c in zip(analises,conferencias):
+            precos,alertas_precos=conferir_precos_publicados(a,versoes)
+            c["precos_oficiais"]=precos
+            c["ocorrencias"].extend(alertas_precos)
+            if not versoes or not precos:
+                c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Tabela oficial não conferida","Arquivo":a["arquivo"],"Parte":a["parte"],"Aba":"","Linha do Excel":"","Profissional":"","CRM":"","Detalhe":"Não foi possível conferir os preços oficiais da competência.","Ação recomendada":"Consulte as publicações manualmente antes de registrar."})
     except Exception as erro:
         st.error(f"Não foi possível concluir a validação: {erro}")
         return
@@ -2654,6 +2900,9 @@ def render_validacao():
                 st.warning(f"{alertas_item} alerta(s) de atenção; conferência necessária.")
             else:
                 st.success("Sem inconsistências nas verificações realizadas.")
+            if conf.get("precos_oficiais"):
+                with st.expander("Comparação de valores com publicações oficiais"):
+                    st.dataframe(pd.DataFrame(conf["precos_oficiais"]),hide_index=True,use_container_width=True)
             with st.expander("Produção, atividades e diagnóstico"):
                 mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
             if criticos:
