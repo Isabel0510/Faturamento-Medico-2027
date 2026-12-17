@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.2-2027"
+VERSAO = "4.3-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2279,6 +2279,196 @@ def render_historico():
                 st.dataframe(pd.DataFrame(dados),hide_index=True,use_container_width=True)
             except Exception as e: st.error(str(e))
 
+# ============================================================
+# CENTRAL DE INCONSISTÊNCIAS
+# ============================================================
+COLUNAS_INCONSISTENCIAS = [
+    "Gravidade", "Tipo", "Arquivo", "Parte", "Aba", "Linha do Excel",
+    "Profissional", "CRM", "Detalhe", "Ação recomendada"
+]
+CAMPOS_PRODUCAO = ["Plantoes","Consultas","Procedimentos","Exames","Interconsultas","Pacotes","Horas","Meses","Dias"]
+
+
+def moeda_decimal(v):
+    try:
+        d = Decimal(str(v))
+        return d if d.is_finite() else Decimal("0")
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal("0")
+
+
+def conferir_inconsistencias(item, base):
+    """Classifica evidências da leitura atual; não consulta tabela de preços oficial."""
+    dados, atividades = item["dados"], item["atividades"]
+    arquivo, parte = item["arquivo"], item["parte"]
+    auditoria = auditar_medicos(dados, base)
+    ocorrencias = []
+    nomes_base = set(base["nome_chave"].astype(str))
+    corretos = 0
+
+    def registrar(gravidade, tipo, detalhe, acao, linha=None):
+        linha = linha or {}
+        ocorrencias.append({
+            "Gravidade": gravidade, "Tipo": tipo, "Arquivo": arquivo, "Parte": parte,
+            "Aba": linha.get("Aba", ""), "Linha do Excel": linha.get("Linha do Excel", ""),
+            "Profissional": linha.get("Nome no relatório", linha.get("Profissional","")),
+            "CRM": linha.get("CRM no relatório", linha.get("CRM","")),
+            "Detalhe": detalhe, "Ação recomendada": acao
+        })
+
+    for r in auditoria.to_dict("records"):
+        situacao = r["Situação"]
+        nome, crm = r["Nome no relatório"], r["CRM no relatório"]
+        referencia = r["Referência / sugestão"]
+        if not crm_valido(crm):
+            registrar("Crítico", "CRM ausente ou inválido",
+                      f"CRM informado: {crm or 'não preenchido'}.",
+                      "Corrija o CRM no relatório original e envie novamente.", r)
+        elif situacao == "CRM divergente para nome":
+            registrar("Crítico", "CRM divergente",
+                      f"O nome consta na base com outro CRM ({referencia}).",
+                      "Confirme a identificação do médico e corrija o relatório ou a base autorizada.", r)
+        elif situacao == "Nome divergente para CRM":
+            if normalizar_texto(nome) in nomes_base:
+                registrar("Crítico", "CRM associado a outro nome",
+                          f"O CRM consta na base para {referencia}; o nome informado também está cadastrado.",
+                          "Verifique a associação do CRM ao profissional e corrija a origem.", r)
+            else:
+                registrar("Atenção", "Nome divergente",
+                          f"Possível diferença de grafia. Referência da base: {referencia}.",
+                          "Confira o nome e o CRM antes de prosseguir.", r)
+        elif situacao == "Não localizado na base":
+            registrar("Atenção", "Profissional não localizado na base",
+                      "Nome e CRM não foram localizados na base interna.",
+                      "Confirme o cadastro do médico antes de prosseguir.", r)
+        elif situacao == "Coincidente na base":
+            corretos += 1
+        else:
+            registrar("Atenção", "Cadastro a conferir", situacao,
+                      "Revise os dados do profissional.", r)
+
+    # Uma aba selecionada mas não reconhecida não pode passar silenciosamente.
+    diagnostico = item.get("diagnostico")
+    if diagnostico is not None and not diagnostico.empty:
+        for r in diagnostico.to_dict("records"):
+            if r.get("Situação") != "OK" or not r.get("Lançamentos válidos",0):
+                registrar("Atenção","Aba sem lançamentos reconhecidos",
+                          str(r.get("Situação","Nenhum lançamento encontrado")),
+                          "Confirme se a aba selecionada contém dados faturáveis.", r)
+
+    resumo = resumo_faturamento(dados, atividades)
+    informado = moeda_decimal(resumo["Valor bruto relatório"])
+    valor_lancamento = moeda_decimal(resumo["Valor total"])
+    if valor_lancamento <= 0:
+        registrar("Crítico","Valor total não positivo",
+                  f"Valor identificado: {formatar_moeda(valor_lancamento)}.",
+                  "Verifique a planilha e a origem do valor; o sistema não registra valor total zero ou negativo.")
+
+    # A verificação matemática é independente do total bruto da atividade.
+    # Divergências só bloqueiam se os componentes forem comparáveis.
+    bruto_calculado = Decimal("0")
+    bruto_por_atividade = Decimal("0")
+    cobertura = atividades is not None and not atividades.empty
+    quantidades = {k: Decimal("0") for k in CAMPOS_PRODUCAO}
+    problemas_preco = 0
+    if cobertura:
+        for r in atividades.to_dict("records"):
+            q = moeda_decimal(r.get("Quantidade"))
+            un = moeda_decimal(r.get("Valor unitario"))
+            bruto = moeda_decimal(r.get("Valor bruto"))
+            tipo = r.get("Tipo")
+            if tipo in quantidades: quantidades[tipo] += q
+            else: cobertura = False
+            if not str(r.get("Codigo","") or "").strip():
+                registrar("Atenção","Código não identificado",
+                          f"Atividade: {r.get('Servico') or 'sem descrição'}.",
+                          "Confirme a identificação do procedimento.",r)
+            if q <= 0 or un <= 0:
+                cobertura = False
+                problemas_preco += 1
+                registrar("Atenção","Quantidade ou valor unitário não conferível",
+                          f"Quantidade: {q}; valor unitário: {formatar_moeda(un)}.",
+                          "Confira o lançamento, a unidade de medida e o valor na origem.",r)
+                continue
+            calculado = q * un
+            bruto_calculado += calculado
+            bruto_por_atividade += calculado.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+            if bruto > 0 and abs(bruto-calculado.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)) > Decimal(".02"):
+                registrar("Crítico","Cálculo da atividade divergente",
+                          f"Informado: {formatar_moeda(bruto)}; quantidade × unitário: {formatar_moeda(calculado)}.",
+                          "Corrija o valor, a quantidade ou a fórmula original.",r)
+
+    # Cobertura: todas as categorias precisam coincidir, para não bloquear um
+    # relatório somente porque o leitor não encontrou algumas atividades.
+    for k in CAMPOS_PRODUCAO:
+        qdados = moeda_decimal(somar_coluna_segura(dados,k))
+        if abs(qdados-quantidades[k]) > Decimal(".000001"):
+            cobertura = False
+    calculado_total = bruto_calculado.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)
+    if informado > 0 and cobertura and calculado_total > 0:
+        diferenca = min(abs(informado-calculado_total), abs(informado-bruto_por_atividade))
+        if diferenca > Decimal(".02"):
+            registrar("Crítico","Valor total divergente",
+                      f"Bruto informado: {formatar_moeda(informado)}; soma independente: {formatar_moeda(calculado_total)}; diferença: {formatar_moeda(diferenca)}.",
+                      "Confira as fórmulas, as quantidades e os valores unitários do relatório.")
+    elif not cobertura:
+        registrar("Atenção","Conferência financeira parcial",
+                  "Nem todas as atividades ou valores unitários puderam ser comparados com os totais.",
+                  "Confira manualmente os valores e os quantitativos antes de registrar.")
+
+    # Mesmo CRM com nomes distintos no mesmo arquivo: sinaliza sem impedir
+    # abreviações legítimas por si só. Já os conflitos com a base bloqueiam acima.
+    for _, grupo in dados.groupby("CRM_ID",dropna=False):
+        crms = {chave_crm(r) for r in grupo["CRM"] if crm_valido(r)}
+        nomes = {normalizar_texto(n) for n in grupo["Profissional"] if normalizar_texto(n)}
+        if crms and len(nomes)>1:
+            registrar("Atenção","Mesmo CRM com grafias diferentes",
+                      "O mesmo identificador médico aparece com mais de uma grafia no relatório.",
+                      "Confirme se os registros se referem ao mesmo profissional.",grupo.iloc[0].to_dict())
+
+    return {"resumo":resumo, "corretos":corretos, "ocorrencias":ocorrencias,
+            "cobertura_financeira":cobertura}
+
+
+def csv_inconsistencias(df):
+    """Protege a exportação CSV de textos interpretados como fórmulas."""
+    seguro = df.copy()
+    for col in seguro.columns:
+        seguro[col] = seguro[col].map(
+            lambda v: "'" + v if isinstance(v,str) and v.lstrip().startswith(("=","+","-","@")) else v
+        )
+    return seguro.to_csv(index=False,sep=";").encode("utf-8-sig")
+
+
+def mostrar_central(resultados):
+    ocorrencias = [r for item in resultados for r in item["ocorrencias"]]
+    criticos = sum(r["Gravidade"]=="Crítico" for r in ocorrencias)
+    alertas = sum(r["Gravidade"]=="Atenção" for r in ocorrencias)
+    corretos = sum(item["corretos"] for item in resultados)
+    st.subheader("Central de inconsistências")
+    st.caption("Conferência cadastral com a base interna e conferência matemática dos dados reconhecidos.")
+    c1,c2,c3=st.columns(3)
+    c1.metric("Linhas cadastrais coincidentes",corretos)
+    c2.metric("Alertas de atenção",alertas)
+    c3.metric("Erros críticos",criticos)
+    if criticos:
+        st.error(f"Lote bloqueado: {criticos} ocorrência(s) crítica(s). Corrija os relatórios e analise novamente.")
+    elif alertas:
+        st.warning("Há alertas que exigem conferência manual antes do lançamento.")
+    else:
+        st.success("Nenhuma inconsistência foi identificada nas verificações realizadas.")
+    if ocorrencias:
+        df=pd.DataFrame(ocorrencias,columns=COLUNAS_INCONSISTENCIAS)
+        ordem={"Crítico":0,"Atenção":1}
+        df=df.assign(_ordem=df["Gravidade"].map(ordem)).sort_values("_ordem",kind="stable").drop(columns="_ordem")
+        filtro=st.radio("Exibir ocorrências",["Todas","Crítico","Atenção"],horizontal=True)
+        visivel=df if filtro=="Todas" else df[df["Gravidade"]==filtro]
+        st.dataframe(visivel,hide_index=True,use_container_width=True)
+        st.download_button("Exportar inconsistências (CSV)",csv_inconsistencias(df),
+                           "inconsistencias_faturamento.csv","text/csv")
+    return criticos,alertas
+
+
 def render_validacao():
     st.title("Validar e faturar relatórios")
     x,y=st.columns(2)
@@ -2298,6 +2488,10 @@ def render_validacao():
         except Exception as e: st.error(f"{a.name}: {e}")
     if st.button("Analisar relatórios",type="primary",disabled=not arquivos):
         st.session_state.pop("analises_2027",None)
+        st.session_state.pop("previa_2027",None)
+        for chave in list(st.session_state):
+            if chave.startswith("rev_"):
+                st.session_state.pop(chave,None)
         if not municipio or len(configs)!=len(arquivos) or any(not c[3].strip() or not c[4] for c in configs):
             st.error("Confirme município, parte e abas de todos os arquivos.")
         elif len({c[2] for c in configs})!=len(configs):
@@ -2319,30 +2513,44 @@ def render_validacao():
         st.warning("Os dados de entrada mudaram. Analise novamente."); return
     try: base=carregar_base_medicos()
     except Exception as e: st.error(f"Base médica indisponível: {e}"); return
+    try:
+        conferencias=[conferir_inconsistencias(a,base) for a in analises]
+    except Exception as erro:
+        st.error(f"Não foi possível concluir a validação: {erro}")
+        return
+    criticos,alertas=mostrar_central(conferencias)
     st.subheader("Conferência e valores por relatório")
     payloads=[]; revisados=[]
-    for a in analises:
+    for a,conf in zip(analises,conferencias):
         with st.container(border=True):
-            resumo=resumo_faturamento(a["dados"],a["atividades"])
+            resumo=conf["resumo"]
             st.markdown(f'**{a["parte"]} — {a["arquivo"]}**')
             cols=st.columns(3)
             cols[0].metric("Valor bruto",formatar_moeda(resumo["Valor total"]))
             cols[1].metric("Médicos no relatório",resumo["Profissionais"])
             cols[2].metric("Plantões",formatar_numero(resumo["Plantoes"],2))
-            audit=auditar_medicos(a["dados"],base)
-            problemas=audit[audit["Situação"]!="Coincidente na base"]
-            divergencia=abs(resumo["Valor bruto relatório"]-resumo["Valor calculado atividades"])>0.01 and resumo["Valor bruto relatório"]>0 and resumo["Valor calculado atividades"]>0
-            if not problemas.empty:
-                st.warning(f"{len(problemas)} linhas com divergência cadastral.")
-                with st.expander("Ver divergências e sugestões",expanded=True): st.dataframe(problemas,hide_index=True,use_container_width=True)
-            else: st.success("Cadastros encontrados na base interna.")
-            if divergencia: st.warning(f'Valor informado {formatar_moeda(resumo["Valor bruto relatório"])} × cálculo de atividades {formatar_moeda(resumo["Valor calculado atividades"])}. Revise antes de lançar.')
-            with st.expander("Produção, atividades e diagnóstico"): mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
+            erros_item=sum(x["Gravidade"]=="Crítico" for x in conf["ocorrencias"])
+            alertas_item=sum(x["Gravidade"]=="Atenção" for x in conf["ocorrencias"])
+            if erros_item:
+                st.error(f"Bloqueado: {erros_item} ocorrência(s) crítica(s).")
+            elif alertas_item:
+                st.warning(f"{alertas_item} alerta(s) de atenção; conferência necessária.")
+            else:
+                st.success("Sem inconsistências nas verificações realizadas.")
+            with st.expander("Produção, atividades e diagnóstico"):
+                mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
+            if criticos:
+                continue
             try:
                 p=preparar_lancamento(a,a["parte"])
                 payloads.append(p)
-                revisados.append(st.checkbox("Conferi este relatório e suas divergências",key="rev_"+a["hash"]))
+                texto="Conferi este relatório e seus alertas de atenção" if alertas_item else "Conferi este relatório"
+                revisados.append(st.checkbox(texto,key="rev_"+a["hash"]))
             except Exception as e: st.error(str(e))
+    if criticos:
+        st.session_state.pop("previa_2027",None)
+        st.info("Nenhum relatório do lote será enviado enquanto houver erros críticos.")
+        return
     if usuario_logado_perfil() not in ("Administrador","Lançador"):
         st.info("Seu perfil pode validar, mas não registrar relatórios."); return
     if len(payloads)!=len(analises) or not all(revisados):
