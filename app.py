@@ -162,8 +162,6 @@ def exigir_login():
         index=0,
     )
 
-    senha = st.text_input("Senha individual", type="password")
-
     continuar = st.button(
         "Continuar",
         type="primary",
@@ -178,8 +176,7 @@ def exigir_login():
 
             if usuario is None:
                 st.error("Não foi possível identificar o usuário selecionado.")
-            elif not usuarios[usuario["login"]].get("senha") or not __import__("hmac").compare_digest(str(usuarios[usuario["login"]]["senha"]), senha):
-                st.error("Senha incorreta ou não configurada para este usuário.")
+
             else:
                 st.session_state["autenticado"] = True
                 st.session_state["usuario_login"] = usuario["login"]
