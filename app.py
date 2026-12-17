@@ -3,6 +3,7 @@ import hashlib
 import re
 import unicodedata
 from datetime import date
+from calendar import monthrange
 from difflib import SequenceMatcher
 
 import pandas as pd
@@ -15,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.9-2027"
+VERSAO = "5.0-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2845,6 +2846,34 @@ def consultar_tabelas_oficiais(competencia, versao_leitor="pdf-2027.3-historico"
         versoes.append(v)
     return sorted(versoes,key=data_ordem_publicacao)
 
+def competencias_do_periodo(inicio,fim):
+    """Todos os meses que intersectam o intervalo, inclusive seus extremos."""
+    if not isinstance(inicio,date) or not isinstance(fim,date) or inicio>fim:
+        raise ValueError("Informe um período válido: início não pode ser posterior ao fim.")
+    a=inicio.year*12+inicio.month-1
+    b=fim.year*12+fim.month-1
+    if b-a>=12:
+        raise ValueError("Selecione um período de até 12 competências para uma única análise.")
+    return tuple(f"{i%12+1:02d}/{i//12:04d}" for i in range(a,b+1))
+
+def consultar_tabelas_periodo(competencias):
+    """Consulta cada mês separadamente; ausência ou falha nunca significa preço validado."""
+    versoes=[]; problemas={}
+    for comp in competencias:
+        try:
+            localizadas=consultar_tabelas_oficiais(comp)
+            if not localizadas:
+                problemas[comp]="Nenhuma publicação localizada para a competência."
+                continue
+            versoes.extend(dict(v,competencia_publicacao=comp) for v in localizadas)
+        except Exception as e:
+            problemas[comp]=f"Consulta indisponível: {e}"
+    return versoes,problemas
+
+def rotulo_publicacao(i,v):
+    comp=v.get("competencia_publicacao","")
+    return f'{i+1} · {comp} · {v["data"]}' if comp else f'{i+1} · {v["data"]}'
+
 def leitura_indisponivel_municipio(v,municipio):
     if v.get("erro_leitura"):
         return v["erro_leitura"]
@@ -2876,7 +2905,7 @@ def comparar_versoes_municipio(versoes,municipio):
         if all(x==valores[0] for x in valores): continue
         linha={"Serviço":k[0],"Tipo":k[1],"Unidade":k[2]}
         for i,(v,val) in enumerate(zip(versoes,valores)):
-            linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_preco_oficial(x) for x in sorted(val)) if val else "Não localizado"
+            linha[rotulo_publicacao(i,v)]=" / ".join(formatar_preco_oficial(x) for x in sorted(val)) if val else "Não localizado"
         linhas.append(linha)
     return linhas
 
@@ -2928,6 +2957,8 @@ def conferir_precos_publicados(item,versoes):
     if not versoes:
         return resultados,ocorrencias
     municipio=chave_tabela(item["municipio"])
+    problemas=item.get("problemas_tabelas",{})
+    multi_mes=len(item.get("competencias_servico",()))>1
     registros_municipio=[[x for x in v["registros"] if chave_tabela(x["municipio"])==municipio] for v in versoes]
     for r in item["atividades"].to_dict("records"):
         s=str(r.get("Servico","")); u=str(r.get("Unidade de medida","")); valor=moeda_decimal(r.get("Valor unitario"))
@@ -2947,7 +2978,10 @@ def conferir_precos_publicados(item,versoes):
             if codigo and any(x.get("codigo") and chave_tabela(x["codigo"])!=chave_tabela(codigo) for x in registros):
                 codigos_divergentes=True
             unidades_inferidas.update(x["unidade"] for x in registros if chave_tabela(x["unidade"])!=chave_tabela(u))
-        if any(falhas):
+        houve_reajuste=bool(por_versao and all(por_versao) and any(p!=por_versao[0] for p in por_versao))
+        if problemas:
+            situacao="Conferência manual — publicação de parte do período indisponível"
+        elif any(falhas):
             situacao="Conferência manual — leitura oficial incompleta para o município"
         elif valor<=0:
             situacao="Conferência manual — valor unitário não identificado"
@@ -2961,39 +2995,56 @@ def conferir_precos_publicados(item,versoes):
             situacao="Código do relatório diferente da referência histórica — confirmar cadastro"
         elif any(z!=identidades_versao[0] for z in identidades_versao):
             situacao="Descrição, tipo ou unidade mudou entre publicações — confirmar vigência"
-        elif any(p!=por_versao[0] for p in por_versao):
-            situacao="Alteração de valor entre publicações — confirmar vigência"
+        elif houve_reajuste:
+            if not any(valor in p for p in por_versao):
+                situacao="Valor diferente de todas as versões encontradas — houve alteração de valor"
+            elif multi_mes:
+                situacao="Reajuste no período — confirmar quantitativos e valores por mês"
+            else:
+                situacao="Alteração de valor entre publicações — confirmar vigência"
         elif all(valor in p for p in por_versao):
             situacao="Valor coincidente em todas as versões encontradas"
         else:
             situacao="Valor diferente em todas as versões encontradas"
-        observacao=""
+        notas=[]
+        if multi_mes and (houve_reajuste or not all(por_versao) or ambiguo or codigos_divergentes or any(z!=identidades_versao[0] for z in identidades_versao)):
+            notas.append("O relatório tem apenas quantitativo agregado. Não é possível determinar a distribuição por competência ou data; solicite a separação antes de confirmar o valor devido.")
+        if problemas:
+            notas.append("Competências não consultadas integralmente: "+", ".join(problemas)+".")
         if unidades_inferidas:
-            observacao="Relatório informa "+u+" sem duração; unidade(s) oficial(is): "+", ".join(sorted(unidades_inferidas))+". Confirme a duração efetivamente realizada."
+            notas.append("Relatório informa "+u+" sem duração; unidade(s) oficial(is): "+", ".join(sorted(unidades_inferidas))+". Confirme a duração efetivamente realizada.")
+        observacao=" ".join(notas)
         linha={"Código do relatório":codigo,"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao}
         for i,(v,p,ref) in enumerate(zip(versoes,por_versao,referencias)):
-            linha[f'{i+1} · {v["data"]}']="Leitura indisponível" if falhas[i] else (" / ".join(formatar_preco_oficial(x) for x in sorted(p)) if p else "Não localizado")
+            linha[rotulo_publicacao(i,v)]="Leitura indisponível" if falhas[i] else (" / ".join(formatar_preco_oficial(x) for x in sorted(p)) if p else "Não localizado")
             linha[f'Referência {i+1}']=ref or "—"
         linha["Observação"]=observacao
         resultados.append(linha)
         if not situacao.startswith("Valor coincidente") or unidades_inferidas:
             tipo="Unidade do plantão a confirmar" if situacao.startswith("Valor coincidente") else "Tabela oficial"
-            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática."})
+            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else ("Confira os quantitativos por mês e as versões oficiais antes de registrar. Nenhum valor será corrigido automaticamente." if multi_mes else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática.")})
     return resultados,ocorrencias
 
 
-def mostrar_publicacoes(versoes,municipio):
+def mostrar_publicacoes(versoes,municipio,problemas=None):
+    problemas=problemas or {}
+    if problemas:
+        for comp,erro in problemas.items():
+            st.warning(f"{comp}: {erro}")
+        st.warning("Consulta do período incompleta. Não é possível declarar os valores conferidos para todo o período.")
     if not versoes:
-        st.warning("Nenhuma publicação localizada para esta competência. Valores oficiais não conferidos.")
+        st.warning("Nenhuma publicação disponível para a conferência. Valores oficiais não conferidos.")
         return
     st.success(f"{len(versoes)} publicação(ões) localizada(s) no catálogo oficial.")
-    st.dataframe(pd.DataFrame([{"Versão":v["titulo"],"Data de referência":v["data"],"Origem da data":v.get("origem_data","Não confirmada"),"Serviços lidos":v["servicos"],"Leitura":"Indisponível" if v.get("erro_leitura") else ("Parcial — seções não reconhecidas" if v.get("erros_municipios") else "Concluída"),"PDF":v["pdf"]} for v in versoes]),hide_index=True,use_container_width=True,column_config={"PDF":st.column_config.LinkColumn("PDF oficial")})
+    st.dataframe(pd.DataFrame([{"Competência da tabela":v.get("competencia_publicacao",""),"Versão":v["titulo"],"Data de referência":v["data"],"Origem da data":v.get("origem_data","Não confirmada"),"Serviços lidos":v["servicos"],"Leitura":"Indisponível" if v.get("erro_leitura") else ("Parcial — seções não reconhecidas" if v.get("erros_municipios") else "Concluída"),"PDF":v["pdf"]} for v in versoes]),hide_index=True,use_container_width=True,column_config={"PDF":st.column_config.LinkColumn("PDF oficial")})
     if any(v.get("erro_leitura") or v.get("erros_municipios") for v in versoes):
         st.caption("Arquivos históricos podem ter seções de formato diferente. A leitura parcial nunca é tratada como ausência de serviço.")
         for v in versoes:
             if v.get("erro_leitura"): st.caption(v["titulo"]+": "+v["erro_leitura"])
             elif v.get("erros_municipios"): st.caption(v["data"]+" — seções excluídas: "+", ".join(v["erros_municipios"]))
     if municipio:
+        if problemas:
+            return
         if any(leitura_indisponivel_municipio(v,municipio) for v in versoes):
             st.warning("A leitura de uma ou mais publicações está incompleta para este município. Consulte os PDFs antes de concluir.")
             return
@@ -3018,7 +3069,7 @@ def render_validacao():
     st.title("Validar e faturar relatórios")
     x,y=st.columns(2)
     municipio=x.selectbox("Município / ente",MUNICIPIOS,index=None,placeholder="Selecione a linha de destino")
-    escolha=y.selectbox("Competência", [f"{m:02d}/2027" for m in range(1,13)] + ["Outra competência (digitar manualmente)"])
+    escolha=y.selectbox("Competência de faturamento", [f"{m:02d}/2027" for m in range(1,13)] + ["Outra competência (digitar manualmente)"])
     if escolha == "Outra competência (digitar manualmente)":
         texto_mes=y.text_input("Informe mês e ano",placeholder="Ex.: 12/2026",key="competencia_manual_validacao")
         mes=normalizar_competencia_manual(texto_mes)
@@ -3029,21 +3080,37 @@ def render_validacao():
     somente_consulta=bool(mes and not mes.endswith("/2027"))
     if somente_consulta:
         y.info("Competência de outro ano: validação e consulta disponíveis, sem lançamento na planilha de 2027.")
+    comps_servico=(mes,) if mes else ()
+    periodo=()
+    periodo_manual=st.checkbox("Informar período de realização dos serviços",help="Utilize quando os relatórios abrangem um ou mais meses diferentes da competência de faturamento.")
+    if periodo_manual and mes:
+        mm,aa=map(int,mes.split("/"))
+        c1,c2=st.columns(2)
+        inicio=c1.date_input("Início do período",value=date(aa,mm,1),format="DD/MM/YYYY",key=f"inicio_servicos_{mes}")
+        fim=c2.date_input("Fim do período",value=date(aa,mm,monthrange(aa,mm)[1]),format="DD/MM/YYYY",key=f"fim_servicos_{mes}")
+        try:
+            comps_servico=competencias_do_periodo(inicio,fim)
+            periodo=(inicio.isoformat(),fim.isoformat())
+        except ValueError as erro:
+            comps_servico=()
+            st.error(str(erro))
+    chave_periodo=(mes,periodo_manual,periodo,comps_servico)
+    if comps_servico:
+        st.caption("Competências das tabelas: "+", ".join(comps_servico)+". Lançamento: "+mes+".")
+        if len(comps_servico)>1:
+            st.info("Relatórios com quantitativo agregado: se houver mudanças de valor, confirme a distribuição dos serviços por mês. O total será lançado apenas na competência de faturamento.")
     arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True)
     with st.expander("Tabelas oficiais ICISMEP · consulta e alterações"):
-        st.caption("Busca automática de todas as publicações da competência ao analisar os relatórios. A comparação não determina a vigência específica de cada serviço.")
-        if st.button("Consultar tabelas da competência",disabled=not mes):
+        st.caption("Busca automática de todas as publicações das competências abrangidas. A comparação não determina a vigência específica de cada serviço.")
+        if st.button("Consultar tabelas do período",disabled=not comps_servico):
             st.session_state.pop("consulta_tabelas_competencia",None)
-            try:
-                with st.spinner("Buscando e lendo os PDFs oficiais…"):
-                    resultado=consultar_tabelas_oficiais(mes)
-                st.session_state["consulta_tabelas_competencia"]=(mes,resultado)
-            except Exception as e:
-                st.error(f"Consulta indisponível: {e}")
+            with st.spinner("Buscando e lendo os PDFs oficiais…"):
+                resultado,problemas=consultar_tabelas_periodo(comps_servico)
+            st.session_state["consulta_tabelas_competencia"]=(chave_periodo,resultado,problemas)
         consulta=st.session_state.get("consulta_tabelas_competencia")
-        if consulta and consulta[0]==mes:
-            st.caption(f"Resultado de consulta para {mes}.")
-            mostrar_publicacoes(consulta[1],municipio)
+        if consulta and consulta[0]==chave_periodo and len(consulta)==3:
+            st.caption("Resultado da consulta para "+", ".join(comps_servico)+".")
+            mostrar_publicacoes(consulta[1],municipio,consulta[2])
     configs=[]
     for idx,a in enumerate(arquivos or []):
         b=a.getvalue()
@@ -3055,37 +3122,33 @@ def render_validacao():
                 escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
             configs.append((a.name,b,h,parte,escolhidas))
         except Exception as e: st.error(f"{a.name}: {e}")
-    if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes):
+    if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes or not comps_servico):
         st.session_state.pop("analises_2027",None)
         st.session_state.pop("previa_2027",None)
         for chave in list(st.session_state):
             if chave.startswith("rev_"):
                 st.session_state.pop(chave,None)
-        if not mes or not municipio or len(configs)!=len(arquivos) or any(not c[3].strip() or not c[4] for c in configs):
+        if not mes or not comps_servico or not municipio or len(configs)!=len(arquivos) or any(not c[3].strip() or not c[4] for c in configs):
             st.error("Confirme município, parte e abas de todos os arquivos.")
         elif len({c[2] for c in configs})!=len(configs):
             st.error("O mesmo arquivo foi selecionado mais de uma vez.")
         else:
             resultados=[]
-            try:
-                with st.spinner("Consultando todas as publicações oficiais da competência…"):
-                    versoes=consultar_tabelas_oficiais(mes)
-                erro_tabela=""
-            except Exception as e:
-                versoes=[]; erro_tabela=str(e)
+            with st.spinner("Consultando todas as publicações oficiais do período…"):
+                versoes,problemas=consultar_tabelas_periodo(comps_servico)
             for nome,b,h,parte,abas in configs:
                 try:
                     dados,atividades,diagnostico=processar_relatorio_cache(b,nome,tuple(abas),PARSER_VERSION)
                     if dados.empty: raise ValueError("Nenhum lançamento encontrado.")
                     item=dict(arquivo=nome,hash=h,municipio=municipio,competencia=mes,dados=dados,atividades=atividades,diagnostico=diagnostico,parte=parte,abas=tuple(abas))
-                    item.update(versoes_oficiais=versoes,erro_tabela=erro_tabela)
+                    item.update(versoes_oficiais=versoes,problemas_tabelas=problemas,competencias_servico=comps_servico,chave_periodo=chave_periodo)
                     resultados.append(item)
                 except Exception as e: st.error(f"{nome}: {e}")
             if len(resultados)==len(configs): st.session_state["analises_2027"]=resultados
     analises=st.session_state.get("analises_2027",[])
     if not analises: return
     assinatura=lambda cs: [(c[2],c[3],tuple(c[4])) for c in cs]
-    if municipio!=analises[0]["municipio"] or mes!=analises[0]["competencia"] or [c[2] for c in configs]!=[a["hash"] for a in analises] or any(c[3]!=a["parte"] or tuple(c[4])!=a["abas"] for c,a in zip(configs,analises)):
+    if not comps_servico or chave_periodo!=analises[0].get("chave_periodo") or municipio!=analises[0]["municipio"] or mes!=analises[0]["competencia"] or [c[2] for c in configs]!=[a["hash"] for a in analises] or any(c[3]!=a["parte"] or tuple(c[4])!=a["abas"] for c,a in zip(configs,analises)):
         st.warning("Os dados de entrada mudaram. Analise novamente."); return
     try: base=carregar_base_medicos()
     except Exception as e: st.error(f"Base médica indisponível: {e}"); return
@@ -3093,14 +3156,13 @@ def render_validacao():
         conferencias=[conferir_inconsistencias(a,base) for a in analises]
         versoes=analises[0].get("versoes_oficiais",[])
         with st.expander("Publicações oficiais e alterações do município",expanded=True):
-            if analises[0].get("erro_tabela"): st.warning("Consulta oficial incompleta: "+analises[0]["erro_tabela"])
-            mostrar_publicacoes(versoes,municipio)
+            mostrar_publicacoes(versoes,municipio,analises[0].get("problemas_tabelas"))
         for a,c in zip(analises,conferencias):
             precos,alertas_precos=conferir_precos_publicados(a,versoes)
             c["precos_oficiais"]=precos
             c["ocorrencias"].extend(alertas_precos)
             if not versoes or not precos:
-                c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Tabela oficial não conferida","Arquivo":a["arquivo"],"Parte":a["parte"],"Aba":"","Linha do Excel":"","Profissional":"","CRM":"","Detalhe":"Não foi possível conferir os preços oficiais da competência.","Ação recomendada":"Consulte as publicações manualmente antes de registrar."})
+                c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Tabela oficial não conferida","Arquivo":a["arquivo"],"Parte":a["parte"],"Aba":"","Linha do Excel":"","Profissional":"","CRM":"","Detalhe":"Não foi possível conferir os preços oficiais do período.","Ação recomendada":"Consulte as publicações manualmente antes de registrar."})
     except Exception as erro:
         st.error(f"Não foi possível concluir a validação: {erro}")
         return
@@ -3133,7 +3195,7 @@ def render_validacao():
             try:
                 p=preparar_lancamento(a,a["parte"])
                 payloads.append(p)
-                texto="Conferi este relatório e seus alertas de atenção" if alertas_item else "Conferi este relatório"
+                texto=("Conferi este relatório, os alertas e a distribuição dos serviços por competência" if len(comps_servico)>1 else "Conferi este relatório e seus alertas de atenção") if alertas_item else "Conferi este relatório"
                 revisados.append(st.checkbox(texto,key="rev_"+a["hash"]))
             except Exception as e: st.error(str(e))
     if somente_consulta:
