@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.1-2027"
+VERSAO = "4.2-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2176,6 +2176,63 @@ def parte_sugerida(nome):
         return f"Parte {int(m.group(1)):02d}{m.group(2)}".strip()
     return ""
 
+# Identificação de relatório: escolha padronizada ou descrição livre.
+PARTES_PADRAO = [f"Parte {n:02d}" for n in range(1, 31)]
+PARTE_MANUAL = "Outra identificação (digitar manualmente)"
+
+
+def sugerir_selecao_parte(nome):
+    sugestao = parte_sugerida(nome)
+    m = re.match(r"^Parte (\d+)(.*)$", sugestao, flags=re.I)
+    if m:
+        base = f"Parte {int(m.group(1)):02d}"
+        if base in PARTES_PADRAO:
+            complemento = m.group(2).strip(" \t-_–—")
+            return base, complemento, sugestao
+        return PARTE_MANUAL, "", sugestao
+    return None, "", ""
+
+
+def montar_identificacao_parte(selecao, complemento="", manual=""):
+    if selecao == PARTE_MANUAL:
+        return str(manual or "").strip()
+    if selecao in PARTES_PADRAO:
+        complemento = str(complemento or "").strip(" \t-_–—")
+        return f"{selecao} - {complemento}" if complemento else selecao
+    return ""
+
+
+def selecionar_parte(nome_arquivo, chave):
+    sugestao, complemento_sugerido, texto_sugerido = sugerir_selecao_parte(nome_arquivo)
+    opcoes = PARTES_PADRAO + [PARTE_MANUAL]
+    indice = opcoes.index(sugestao) if sugestao in opcoes else None
+    selecao = st.selectbox(
+        "Parte do relatório",
+        options=opcoes,
+        index=indice,
+        placeholder="Selecione a parte",
+        key=f"selecao_parte_{chave}",
+        help="Escolha de 01 a 30 ou informe outra identificação."
+    )
+    if selecao == PARTE_MANUAL:
+        manual = st.text_input(
+            "Identificação manual",
+            value=texto_sugerido,
+            placeholder="Ex.: Parte 31, HJK 02, Complementar",
+            key=f"parte_manual_{chave}"
+        )
+        return montar_identificacao_parte(selecao, manual=manual)
+    if selecao in PARTES_PADRAO:
+        complemento = st.text_input(
+            "Unidade ou complemento (opcional)",
+            value=complemento_sugerido,
+            placeholder="Ex.: MAC, UPA, TFD, complementar",
+            key=f"complemento_parte_{chave}"
+        )
+        return montar_identificacao_parte(selecao, complemento=complemento)
+    return ""
+
+
 def recarregar_historico():
     return chamada_2027("historico")["historico"]
 
@@ -2234,8 +2291,8 @@ def render_validacao():
         h=hashlib.sha256(b).hexdigest()
         try:
             abas=listar_abas_planilha_cache(b,a.name)
-            with st.expander(a.name):
-                parte=st.text_input("Identificação da parte / unidade (única no mês)",value=parte_sugerida(a.name),key=f"parte_{idx}_{h}")
+            with st.expander(a.name, expanded=True):
+                parte=selecionar_parte(a.name, f"{idx}_{h}")
                 escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
             configs.append((a.name,b,h,parte,escolhidas))
         except Exception as e: st.error(f"{a.name}: {e}")
