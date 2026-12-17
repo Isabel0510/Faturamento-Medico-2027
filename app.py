@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.0-2027-teste"
+VERSAO = "4.1-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -132,7 +132,8 @@ def exigir_login():
     if st.session_state.get("autenticado", False):
         return
 
-    st.title("👤 Quem é você?")
+    st.title("Sistema de Faturamento Médico")
+    st.caption("SERMEP | 2027")
     st.write(
         "Selecione seu nome para continuar. "
         "Essa identificação será usada no histórico dos lançamentos."
@@ -176,7 +177,6 @@ def exigir_login():
 
             if usuario is None:
                 st.error("Não foi possível identificar o usuário selecionado.")
-
             else:
                 st.session_state["autenticado"] = True
                 st.session_state["usuario_login"] = usuario["login"]
@@ -2319,22 +2319,190 @@ def render_validacao():
             st.rerun()
         except Exception as e: st.error(str(e))
 
-exigir_login()
-st.sidebar.title("Faturamento 2027")
-st.sidebar.caption(f'{usuario_logado_nome()} · {usuario_logado_perfil()}')
-if st.sidebar.button("Sair"): fazer_logout()
-menu=st.sidebar.radio("Menu",["Painel inicial","Validar relatórios","Histórico","Base cadastral"])
-if aviso:=st.session_state.pop("aviso_2027",None): st.success(aviso)
-if menu=="Painel inicial":
-    st.title("Faturamento de serviços médicos 2027")
-    st.caption("SERMEP — versão de testes")
+# ============================================================
+# LAYOUT E PAINEL DE ACOMPANHAMENTO
+# ============================================================
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+
+def aplicar_layout():
+    st.markdown("""
+<style>
+    .stApp { background-color: #F4F7FA; color: #17324A; }
+    [data-testid="stMainBlockContainer"], .block-container {
+        max-width: 1440px;
+        padding-top: 2.7rem;
+        padding-bottom: 3rem;
+    }
+    [data-testid="stHeader"] { background-color: #F4F7FA; }
+    [data-testid="stSidebar"] { background-color: #102D43; }
+    [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2,
+    [data-testid="stSidebar"] h3, [data-testid="stSidebar"] p,
+    [data-testid="stSidebar"] label { color: #E4EDF4 !important; }
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+        color: #B6C8D6 !important;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] { gap: .5rem; }
+    [data-testid="stSidebar"] [role="radiogroup"] label {
+        padding: .5rem .55rem; border-radius: 8px;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+        background: #23526A;
+    }
+    [data-testid="stSidebar"] button { border-radius: 8px; }
+    [data-testid="stMain"] h1 { font-size: clamp(1.75rem, 2.5vw, 2.35rem); letter-spacing: -.035em; color: #142F46; }
+    [data-testid="stMain"] h2, [data-testid="stMain"] h3 { color: #18364D; letter-spacing: -.02em; }
+    [data-testid="stMetric"] {
+        background: #FFFFFF;
+        border: 1px solid #DCE6ED;
+        border-radius: 14px;
+        padding: 1.05rem 1.15rem;
+        min-width: 0;
+        box-shadow: 0 2px 6px rgba(16,45,67,.04);
+        border-top: 3px solid #148477;
+    }
+    [data-testid="stMetricLabel"] p { color: #4D6071; font-size: .86rem; }
+    [data-testid="stMetricValue"] { color: #17364B; font-size: clamp(1.3rem, 2.3vw, 2rem); font-weight: 680; }
+    [data-testid="stMetricValue"] > div { white-space: normal; overflow-wrap: anywhere; }
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background: #FFFFFF;
+        border-radius: 14px;
+    }
+    [data-testid="stDataFrame"] { border-radius: 9px; overflow: hidden; }
+    [data-testid="stExpander"] details { background: #FFFFFF; border-radius: 10px; }
+    .stButton button[kind="primary"] {
+        background: #147A71; border-color: #147A71; color: #FFFFFF;
+        font-weight: 600; border-radius: 8px;
+    }
+    .stButton button[kind="primary"]:hover { background: #0F675F; border-color: #0F675F; }
+    .stButton button[kind="primary"]:disabled { opacity: .52; }
+    .stButton button, .stDownloadButton button { border-radius: 8px; }
+    .brand { border-bottom: 1px solid #335066; margin-bottom: .8rem; padding: .15rem 0 1rem; }
+    .brand-title { color: #FFF; font-size: 1.25rem; font-weight: 700; letter-spacing: -.02rem; }
+    .brand-subtitle { color: #B6C8D6; font-size: .82rem; margin-top: .25rem; }
+    .dashboard-caption { color: #526778; font-size: .93rem; margin-top: -.3rem; }
+    @media (max-width: 768px) {
+        .block-container { padding: 1.4rem 1rem 2rem; }
+        [data-testid="stMetric"] { padding: .8rem; }
+    }
+</style>
+""", unsafe_allow_html=True)
+
+
+def dados_painel(registros, competencia="Todas as competências"):
+    """Agrega apenas o histórico ativo, usando centavos para evitar erros de arredondamento."""
+    colunas=["competencia","municipio","parte","valor_total","data"]
+    linhas=[]
+    for item in registros:
+        if competencia!="Todas as competências" and item.get("competencia")!=competencia:
+            continue
+        municipio=str(item.get("municipio","")).strip()
+        if not municipio or "valor_total" not in item:
+            raise ValueError("Histórico contém um lançamento sem município ou valor.")
+        try:
+            valor=Decimal(str(item["valor_total"]))
+            if not valor.is_finite(): raise ValueError("Valor não finito.")
+            centavos=int((valor*100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        except (InvalidOperation, ValueError, OverflowError):
+            raise ValueError("Histórico contém um valor financeiro inválido.")
+        linhas.append({"competencia":item.get("competencia",""),"municipio":municipio,
+                       "parte":str(item.get("parte","")),"valor_total":centavos/100,
+                       "data":str(item.get("data","")),"centavos":centavos})
+    dados=pd.DataFrame(linhas,columns=colunas+["centavos"])
+    if dados.empty:
+        agrupado=pd.DataFrame(columns=["Município / ente","Valor total","Relatórios","Valor em reais"])
+        return dados,agrupado,0.0
+    # Consolida grafias equivalentes da mesma entidade, sem fundir municípios distintos.
+    dados["chave_municipio"]=dados["municipio"].map(normalizar_texto)
+    agrupado=(dados.groupby("chave_municipio",as_index=False)
+        .agg(**{"Município / ente":("municipio","first"),"centavos":("centavos","sum"),"Relatórios":("municipio","size")}))
+    agrupado["Valor total"]=agrupado["centavos"]/100
+    agrupado["Valor em reais"]=agrupado["Valor total"].map(formatar_moeda)
+    agrupado=agrupado.sort_values(["Valor total","Município / ente"],ascending=[False,True]).reset_index(drop=True)
+    return dados,agrupado,float(dados["centavos"].sum())/100
+
+
+def grafico_municipios(agrupado):
+    # Vega-Lite faz parte do Streamlit; não exige uma nova dependência do projeto.
+    altura=max(220, len(agrupado)*35)
+    spec={
+        "mark":{"type":"bar","cornerRadiusEnd":5,"height":{"band":0.6},"color":"#16877A"},
+        "encoding":{
+            "y":{"field":"Município / ente","type":"nominal","title":None,
+                 "sort":{"field":"Valor total","order":"descending"},
+                 "axis":{"labelLimit":240,"labelFontSize":12,"labelPadding":9,"ticks":False,"domain":False}},
+            "x":{"field":"Valor total","type":"quantitative","title":"Valor registrado (R$)",
+                 "axis":{"format":".3s","grid":True,"gridColor":"#E3EAF0","domain":False,"labelColor":"#526778"},
+                 "scale":{"zero":True}},
+            "tooltip":[{"field":"Município / ente","type":"nominal","title":"Município / ente"},
+                       {"field":"Valor em reais","type":"nominal","title":"Valor total"},
+                       {"field":"Relatórios","type":"quantitative","title":"Relatórios ativos"}]
+        },
+        "height":altura,
+        "config":{"view":{"stroke":None},"axis":{"titleFontSize":12,"titleColor":"#526778"}}
+    }
+    st.vega_lite_chart(agrupado[["Município / ente","Valor total","Relatórios","Valor em reais"]],
+                       spec,use_container_width=True)
+
+
+def render_painel():
+    st.title("Painel de faturamento")
+    st.markdown('<p class="dashboard-caption">Acompanhamento dos relatórios ativos e dos valores registrados em 2027.</p>',unsafe_allow_html=True)
     try:
-        r=recarregar_historico()
-        x,y=st.columns(2)
-        x.metric("Relatórios ativos",len(r)); y.metric("Valor total registrado",formatar_moeda(sum(i["valor_total"] for i in r)))
-        if r: st.dataframe(pd.DataFrame(r)[["competencia","municipio","parte","valor_total"]],hide_index=True,use_container_width=True)
-    except Exception as e: st.warning(str(e))
-    st.info("Use Validar relatórios para analisar, conferir e registrar em uma única tela.")
+        registros=recarregar_historico()
+        if not isinstance(registros,list):
+            raise ValueError("O histórico retornou em formato inesperado.")
+    except Exception as erro:
+        st.error("Não foi possível consultar os dados do faturamento. Nenhum valor será exibido até restabelecer a conexão.")
+        with st.expander("Detalhes da conexão"): st.write(str(erro))
+        if st.button("Tentar novamente"): st.rerun()
+        return
+    meses=["Todas as competências"]+[f"{m:02d}/2027" for m in range(1,13)]
+    f,refresh=st.columns([3,1])
+    competencia=f.selectbox("Competência",meses,key="competencia_painel")
+    with refresh:
+        st.write("")
+        st.button("Atualizar painel",use_container_width=True,key="atualizar_painel")
+    try:
+        dados,agrupado,total=dados_painel(registros,competencia)
+    except ValueError as erro:
+        st.error(str(erro)); return
+    c1,c2,c3=st.columns([1,1.55,1])
+    c1.metric("Relatórios ativos",formatar_numero(len(dados)))
+    c2.metric("Valor total registrado",formatar_moeda(total))
+    c3.metric("Municípios / entes com lançamento",formatar_numero(len(agrupado)))
+    st.caption("Valores brutos dos relatórios ativos, sem os registros excluídos ou substituídos.")
+    with st.container(border=True):
+        st.subheader("Faturamento por município / ente")
+        st.caption("Comparação dos valores registrados na competência selecionada, em ordem decrescente.")
+        if agrupado.empty:
+            st.info("Ainda não há relatórios ativos para a competência selecionada.")
+        else:
+            grafico_municipios(agrupado)
+            with st.expander("Consultar valores por município / ente"):
+                tabela=agrupado[["Município / ente","Valor em reais","Relatórios"]].rename(columns={"Valor em reais":"Valor total"})
+                st.dataframe(tabela,hide_index=True,use_container_width=True)
+                st.download_button("Exportar valores por município (CSV)",
+                    tabela.to_csv(index=False,sep=";").encode("utf-8-sig"),"faturamento_por_municipio.csv")
+    if not dados.empty:
+        with st.container(border=True):
+            st.subheader("Últimos relatórios registrados")
+            recentes=dados.sort_values("data",ascending=False).head(10).copy()
+            recentes["valor_total"]=recentes["valor_total"].map(formatar_moeda)
+            st.dataframe(recentes[["competencia","municipio","parte","valor_total"]].rename(columns={
+                "competencia":"Competência","municipio":"Município / ente","parte":"Parte / unidade","valor_total":"Valor total"}),
+                hide_index=True,use_container_width=True)
+
+
+aplicar_layout()
+exigir_login()
+st.sidebar.markdown('<div class="brand"><div class="brand-title">Faturamento Médico</div><div class="brand-subtitle">ICISMEP · SERMEP | 2027</div></div>',unsafe_allow_html=True)
+st.sidebar.caption(f'{usuario_logado_nome()} · {usuario_logado_perfil()}')
+menu=st.sidebar.radio("Navegação",["Painel inicial","Validar relatórios","Histórico","Base cadastral"])
+st.sidebar.divider()
+if st.sidebar.button("Sair",use_container_width=True): fazer_logout()
+st.sidebar.caption(f"Versão {VERSAO}")
+if aviso:=st.session_state.pop("aviso_2027",None): st.success(aviso)
+if menu=="Painel inicial": render_painel()
 elif menu=="Validar relatórios": render_validacao()
 elif menu=="Histórico": render_historico()
 else:
