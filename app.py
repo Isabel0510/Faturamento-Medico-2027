@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.5-2027"
+VERSAO = "4.6-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2157,6 +2157,8 @@ def chamada_2027(acao, **kwargs):
     return retorno
 
 def preparar_lancamento(item, parte):
+    if not re.fullmatch(r"(?:0[1-9]|1[0-2])/2027", str(item.get("competencia",""))):
+        raise ValueError("Somente competências de 2027 podem ser lançadas na planilha de 2027.")
     resumo = resumo_faturamento(item["dados"], item["atividades"])
     medicos = montar_historico_medicos(item["dados"], item["atividades"])
     if not medicos:
@@ -2803,24 +2805,43 @@ def mostrar_publicacoes(versoes,municipio):
             st.info("Nenhuma alteração detectada entre as versões encontradas para o município.")
 
 
+def normalizar_competencia_manual(valor):
+    """Aceita M/AAAA ou MM/AAAA e devolve MM/AAAA; rejeita datas inválidas."""
+    achado = re.fullmatch(r"([0-9]{1,2})\s*/\s*([0-9]{4})", str(valor or "").strip())
+    if not achado or not 1 <= int(achado[1]) <= 12 or not 1 <= int(achado[2]) <= 9999:
+        return ""
+    return f"{int(achado[1]):02d}/{achado[2]}"
+
 def render_validacao():
     st.title("Validar e faturar relatórios")
     x,y=st.columns(2)
     municipio=x.selectbox("Município / ente",MUNICIPIOS,index=None,placeholder="Selecione a linha de destino")
-    mes=y.selectbox("Competência", [f"{m:02d}/2027" for m in range(1,13)])
+    escolha=y.selectbox("Competência", [f"{m:02d}/2027" for m in range(1,13)] + ["Outra competência (digitar manualmente)"])
+    if escolha == "Outra competência (digitar manualmente)":
+        texto_mes=y.text_input("Informe mês e ano",placeholder="Ex.: 12/2026",key="competencia_manual_validacao")
+        mes=normalizar_competencia_manual(texto_mes)
+        if not mes:
+            y.caption("Informe uma competência válida no formato MM/AAAA.")
+    else:
+        mes=escolha
+    somente_consulta=bool(mes and not mes.endswith("/2027"))
+    if somente_consulta:
+        y.info("Competência de outro ano: validação e consulta disponíveis, sem lançamento na planilha de 2027.")
     arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True)
     with st.expander("Tabelas oficiais ICISMEP · consulta e alterações"):
         st.caption("Busca automática de todas as publicações da competência ao analisar os relatórios. A comparação não determina a vigência específica de cada serviço.")
-        if st.button("Testar consulta com dezembro/2026"):
+        if st.button("Consultar tabelas da competência",disabled=not mes):
+            st.session_state.pop("consulta_tabelas_competencia",None)
             try:
                 with st.spinner("Buscando e lendo os PDFs oficiais…"):
-                    st.session_state["teste_tabelas_2027"]=consultar_tabelas_oficiais("12/2026")
+                    resultado=consultar_tabelas_oficiais(mes)
+                st.session_state["consulta_tabelas_competencia"]=(mes,resultado)
             except Exception as e:
-                st.session_state.pop("teste_tabelas_2027",None)
-                st.error(f"Consulta de teste indisponível: {e}")
-        if "teste_tabelas_2027" in st.session_state:
-            st.caption("Demonstração histórica — não utilizada nos lançamentos de 2027.")
-            mostrar_publicacoes(st.session_state["teste_tabelas_2027"],municipio)
+                st.error(f"Consulta indisponível: {e}")
+        consulta=st.session_state.get("consulta_tabelas_competencia")
+        if consulta and consulta[0]==mes:
+            st.caption(f"Publicações encontradas para {mes}.")
+            mostrar_publicacoes(consulta[1],municipio)
     configs=[]
     for idx,a in enumerate(arquivos or []):
         b=a.getvalue()
@@ -2832,13 +2853,13 @@ def render_validacao():
                 escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
             configs.append((a.name,b,h,parte,escolhidas))
         except Exception as e: st.error(f"{a.name}: {e}")
-    if st.button("Analisar relatórios",type="primary",disabled=not arquivos):
+    if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes):
         st.session_state.pop("analises_2027",None)
         st.session_state.pop("previa_2027",None)
         for chave in list(st.session_state):
             if chave.startswith("rev_"):
                 st.session_state.pop(chave,None)
-        if not municipio or len(configs)!=len(arquivos) or any(not c[3].strip() or not c[4] for c in configs):
+        if not mes or not municipio or len(configs)!=len(arquivos) or any(not c[3].strip() or not c[4] for c in configs):
             st.error("Confirme município, parte e abas de todos os arquivos.")
         elif len({c[2] for c in configs})!=len(configs):
             st.error("O mesmo arquivo foi selecionado mais de uma vez.")
@@ -2905,7 +2926,7 @@ def render_validacao():
                     st.dataframe(pd.DataFrame(conf["precos_oficiais"]),hide_index=True,use_container_width=True)
             with st.expander("Produção, atividades e diagnóstico"):
                 mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
-            if criticos:
+            if criticos or somente_consulta:
                 continue
             try:
                 p=preparar_lancamento(a,a["parte"])
@@ -2913,6 +2934,10 @@ def render_validacao():
                 texto="Conferi este relatório e seus alertas de atenção" if alertas_item else "Conferi este relatório"
                 revisados.append(st.checkbox(texto,key="rev_"+a["hash"]))
             except Exception as e: st.error(str(e))
+    if somente_consulta:
+        st.session_state.pop("previa_2027",None)
+        st.info("Validação concluída em modo consulta. O lançamento está indisponível para competências fora de 2027.")
+        return
     if criticos:
         st.session_state.pop("previa_2027",None)
         st.info("Nenhum relatório do lote será enviado enquanto houver erros críticos.")
