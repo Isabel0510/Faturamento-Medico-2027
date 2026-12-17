@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.7-2027"
+VERSAO = "4.8-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2704,10 +2704,88 @@ def obter_oficial(url,limite=20_000_000,params=None):
             partes.append(bloco)
         return b"".join(partes),r.headers
 
+import re
+from decimal import Decimal
+from bisect import bisect_left
+def ler_pdf_legado(conteudo):
+    import fitz
+    with fitz.open(stream=conteudo,filetype="pdf") as doc:
+        capa=doc[0].get_text()
+        if "TABELA DE SERVIÇOS MÉDICOS" not in capa.upper() or "MUNICÍPIOS" not in capa.upper():
+            raise ValueError("Cabeçalho histórico não reconhecido.")
+        registros=[]; atual=None; seções=set(); erros={}; contagem_moedas=0
+        for i,pg in enumerate(doc):
+            words=pg.get_text("words")
+            moedas=[w for w in words if w[4]=="R$"]
+            if not moedas: continue
+            if abs(pg.rect.width-595.32)>2 or abs(pg.rect.height-841.92)>2:
+                raise ValueError(f"Dimensões da página histórica {i+1} não reconhecidas.")
+            # Colunas foram conferidas com as bordas vetoriais do PDF histórico.
+            desen=pg.get_drawings()
+            hs=[d["rect"] for d in desen if 0<d["rect"].height<=1.5 and d["rect"].width>1.5]
+            vs=[d["rect"] for d in desen if 0<d["rect"].width<=1.5 and d["rect"].height>1.5]
+            titulos=[]
+            for b in pg.get_text("dict")["blocks"]:
+                for l in b.get("lines",[]):
+                    txt=" ".join("".join(x["text"] for x in l["spans"]).split())
+                    m=re.fullmatch(r"SERVIÇOS MÉDICOS EXECUTADOS NAS UNIDADES DE SAÚDE DO MUNICÍPIO DE (.+)",txt,re.I)
+                    if m: titulos.append((l["bbox"][1],m[1]))
+                    elif txt.upper()=="SERVIÇOS MÉDICOS EXECUTADOS NAS UNIDADES DE SAÚDE DO ICISMEP": titulos.append((l["bbox"][1],"ICISMEP"))
+                    elif txt.upper().startswith("SERVIÇOS MÉDICOS EXECUTADOS NAS UNIDADES ASSISTENCIAIS DA FUNDAÇÃO HOSPITALAR") and "FHEMIG" in txt.upper(): titulos.append((l["bbox"][1],"FHEMIG"))
+                    elif txt.upper().startswith("SERVIÇOS MÉDICOS EXECUTADOS NAS UNIDADES"):
+                        raise ValueError(f"Seção histórica desconhecida: {txt}")
+            titulos.sort()
+            def mid(w): return ((w[0]+w[2])/2,(w[1]+w[3])/2)
+            def celula(a,b,y):
+                x=(a+b)/2
+                linhas=sorted(set(round((h.y0+h.y1)/2,2) for h in hs if h.x0-0.6<=x<=h.x1+0.6))
+                k=bisect_left(linhas,y)
+                if k==0 or k==len(linhas): raise ValueError(f"Bordas não encontradas na página {i+1}, coluna {a}.")
+                lo,hi=linhas[k-1],linhas[k]
+                if hi-lo>700: raise ValueError(f"Célula histórica excessiva na página {i+1}.")
+                sel=[w for w in words if a<mid(w)[0]<b and lo<mid(w)[1]<hi]
+                sel.sort(key=lambda w:(round(mid(w)[1],1),w[0]))
+                # Use ordem por linha com tolerância a diferenças de fonte.
+                grupos=[]
+                for w in sel:
+                    yw=mid(w)[1]
+                    if not grupos or abs(yw-grupos[-1][0])>1.2: grupos.append([yw,[w]])
+                    else: grupos[-1][1].append(w)
+                return " ".join(" ".join(w[4] for w in sorted(g[1],key=lambda w:w[0])) for g in grupos)
+            for w in sorted(moedas,key=lambda x:x[1]):
+                y=mid(w)[1]
+                while titulos and titulos[0][0]<y:
+                    _,atual=titulos.pop(0); seções.add(atual)
+                if atual is None: raise ValueError("Município não identificado.")
+                contagem_moedas+=1
+                try:
+                    # FHEMIG pode ter coluna adicional de unidade assistencial.
+                    colextra=any(abs((r.x0+r.x1)/2-110.7)<1.5 and r.y0<y<r.y1 for r in vs)
+                    codigo=celula(18.5,42.4,y)
+                    desc=celula(110.7 if colextra else 42.4,397.0,y)
+                    if colextra:
+                        hospital=celula(42.4,110.7,y)
+                        if hospital: desc=hospital+" · "+desc
+                    tipo=celula(397.0,452.8,y)
+                    unidade=celula(452.8,524.3,y)
+                    valor=re.sub(r"\s+","",celula(524.3,575.0,y))
+                    m=re.fullmatch(r"R\$([\d.]+,\d{2,6})",valor)
+                    if not re.fullmatch(r"\d+[A-Za-z]?",codigo) or not desc or not tipo or not unidade or not m:
+                        raise ValueError(f"Registro histórico incompleto página {i+1}: {codigo!r}, {desc!r}, {tipo!r}, {unidade!r}, {valor!r}")
+                    registros.append(dict(municipio=atual,codigo=codigo,descricao=desc,tipo=tipo,unidade=unidade,valor=str(Decimal(m[1].replace(".","").replace(",","."))),pagina=i+1))
+                except ValueError as e:
+                    erros.setdefault(atual,str(e))
+            if titulos:
+                _,atual=titulos[-1]; seções.add(atual)
+        registros=[r for r in registros if r["municipio"] not in erros]
+        if not registros: raise ValueError("Nenhum serviço histórico lido.")
+        return dict(data="",tabelas=len(seções),servicos=len(registros),registros=registros,formato="histórico",erros_municipios=erros,linhas_moeda=contagem_moedas)
+
+
 def descobrir_publicacoes(competencia):
     mes,ano=competencia.split("/")
     nome=MESES_OFICIAIS[int(mes)-1]
-    prefixo=chave_tabela("Tabela de Serviços Médicos para Municípios/Territorialidades Conveniadas")
+    prefixos=tuple(chave_tabela(x) for x in ("Tabela de Serviços Médicos para Municípios/Territorialidades Conveniadas","Tabela de Serviços Médicos nos Municípios/Entes não consorciados"))
     consulta=f"{nome} {ano}"; paginas=1; itens=[]; pagina=1
     while pagina<=paginas:
         b,h=obter_oficial(ICISMEP_SITE+"/wp-json/wp/v2/tabela",params={"search":consulta,"per_page":100,"page":pagina,"_fields":"id,slug,link,title"})
@@ -2721,26 +2799,63 @@ def descobrir_publicacoes(competencia):
     versoes=[]
     for item in itens:
         titulo=unescape(item["title"]["rendered"]); c=chave_tabela(titulo)
-        if not c.startswith(prefixo): continue
+        if not c.startswith(prefixos): continue
         if not re.search(r'\b'+re.escape(chave_tabela(nome))+r'(?: de)? '+re.escape(ano)+r'\b',c): continue
         versoes.append(dict(titulo=titulo,link=url_oficial(item["link"])))
     if len({v['link'] for v in versoes})!=len(versoes): raise ValueError("Publicações repetidas no catálogo.")
     return versoes
 
+def data_nome_pdf(url):
+    m=re.search(r"(?<![0-9])(\d{2})[.\-](\d{2})[.\-]?(\d{4})(?![0-9])",urlparse(url).path.rsplit("/",1)[-1])
+    if m:
+        try: return datetime(int(m[3]),int(m[2]),int(m[1])).strftime("%d/%m/%Y")
+        except ValueError: pass
+    return "Não identificada"
+
+def data_ordem_publicacao(v):
+    try: return datetime.strptime(v["data"],"%d/%m/%Y")
+    except ValueError: return datetime.max
+
 @st.cache_data(ttl=1800,show_spinner=False,max_entries=18)
-def consultar_tabelas_oficiais(competencia, versao_leitor="pdf-2027.2-cabecalhos"):
+def consultar_tabelas_oficiais(competencia, versao_leitor="pdf-2027.3-historico"):
     publicacoes=descobrir_publicacoes(competencia)
     versoes=[]
     for p in publicacoes:
-        html,_=obter_oficial(p["link"],limite=4_000_000)
-        parser=LinksPDF(); parser.feed(html.decode("utf-8",errors="replace"))
-        links=list(dict.fromkeys(urljoin(p["link"],l) for l in parser.links))
-        if len(links)!=1: raise ValueError(f"PDF não identificado de forma única: {p['titulo']}")
-        pdf,_=obter_oficial(links[0])
-        if not pdf.startswith(b"%PDF-"): raise ValueError("O documento oficial não é PDF.")
-        v=ler_pdf_oficial(pdf); v.update(p,pdf=links[0],hash=hashlib.sha256(pdf).hexdigest())
+        v=dict(p,data="Não identificada",servicos=0,registros=[],pdf=p["link"])
+        try:
+            html,_=obter_oficial(p["link"],limite=4_000_000)
+            parser=LinksPDF(); parser.feed(html.decode("utf-8",errors="replace"))
+            links=list(dict.fromkeys(urljoin(p["link"],l) for l in parser.links))
+            if len(links)!=1: raise ValueError(f"PDF não identificado de forma única: {p['titulo']}")
+            v["pdf"]=url_oficial(links[0])
+            v["data"]=data_nome_pdf(v["pdf"])
+            pdf,_=obter_oficial(v["pdf"])
+            if not pdf.startswith(b"%PDF-"): raise ValueError("O documento oficial não é PDF.")
+            try:
+                lido=ler_pdf_oficial(pdf)
+                lido["origem_data"]="Capa do PDF"
+            except ValueError:
+                lido=ler_pdf_legado(pdf)
+                lido["data"]=v["data"]
+                lido["origem_data"]="Nome do PDF (não determina vigência)"
+            v.update(lido,hash=hashlib.sha256(pdf).hexdigest())
+        except Exception as erro:
+            # Publicação localizada permanece visível, mas jamais é tida como conferida.
+            v["erro_leitura"]=str(erro)
         versoes.append(v)
-    return sorted(versoes,key=lambda v:datetime.strptime(v["data"],"%d/%m/%Y"))
+    return sorted(versoes,key=data_ordem_publicacao)
+
+def leitura_indisponivel_municipio(v,municipio):
+    if v.get("erro_leitura"):
+        return v["erro_leitura"]
+    erros=v.get("erros_municipios",{})
+    return next((e for m,e in erros.items() if chave_tabela(m)==chave_tabela(municipio)),"")
+
+def formatar_preco_oficial(valor):
+    # Preserva centavos fracionários presentes em documentos históricos.
+    d=Decimal(str(valor)); casas=max(2,-d.as_tuple().exponent)
+    return "R$ "+format(d,f",.{casas}f").replace(",","X").replace(".",",").replace("X",".")
+
 
 def chave_servico_oficial(s):
     s=chave_tabela(s)
@@ -2761,7 +2876,7 @@ def comparar_versoes_municipio(versoes,municipio):
         if all(x==valores[0] for x in valores): continue
         linha={"Serviço":k[0],"Tipo":k[1],"Unidade":k[2]}
         for i,(v,val) in enumerate(zip(versoes,valores)):
-            linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_moeda(x) for x in sorted(val)) if val else "Não localizado"
+            linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_preco_oficial(x) for x in sorted(val)) if val else "Não localizado"
         linhas.append(linha)
     return linhas
 
@@ -2809,16 +2924,21 @@ def conferir_precos_publicados(item,versoes):
         k=(codigo,s,u,valor)
         if k in vistos: continue
         vistos.add(k)
-        por_versao=[]; identidades_versao=[]; referencias=[]; ambiguo=False; unidades_inferidas=set()
+        por_versao=[]; identidades_versao=[]; referencias=[]; ambiguo=False; unidades_inferidas=set(); codigos_divergentes=False
+        falhas=[leitura_indisponivel_municipio(v,item["municipio"]) for v in versoes]
         for v,registros_locais in zip(versoes,registros_municipio):
             registros=candidatos_servico_oficial(registros_locais,s,u)
             identidades={(chave_tabela(x["descricao"]),tipo_dia_oficial(x["tipo"]),chave_tabela(x["unidade"])) for x in registros}
             if len(identidades)>1 or len({x["valor"] for x in registros})>1: ambiguo=True
             identidades_versao.append(identidades)
             por_versao.append({Decimal(x["valor"]) for x in registros})
-            referencias.append(" / ".join(sorted({f'{x["tipo"]} · {x["unidade"]} (pág. {x["pagina"]})' for x in registros})))
+            referencias.append(" / ".join(sorted({f'{x["tipo"]} · {x["unidade"]} (pág. {x["pagina"]})'+(f' · Código oficial {x["codigo"]}' if x.get("codigo") else "") for x in registros})))
+            if codigo and any(x.get("codigo") and chave_tabela(x["codigo"])!=chave_tabela(codigo) for x in registros):
+                codigos_divergentes=True
             unidades_inferidas.update(x["unidade"] for x in registros if chave_tabela(x["unidade"])!=chave_tabela(u))
-        if valor<=0:
+        if any(falhas):
+            situacao="Conferência manual — leitura oficial incompleta para o município"
+        elif valor<=0:
             situacao="Conferência manual — valor unitário não identificado"
         elif ambiguo:
             situacao="Conferência manual — mais de um serviço, tipo ou unidade compatível"
@@ -2826,6 +2946,8 @@ def conferir_precos_publicados(item,versoes):
             situacao="Conferência manual — serviço/unidade não localizado nas versões"
         elif not all(por_versao):
             situacao="Serviço localizado apenas em parte das publicações — confirmar vigência"
+        elif codigos_divergentes:
+            situacao="Código do relatório diferente da referência histórica — confirmar cadastro"
         elif any(z!=identidades_versao[0] for z in identidades_versao):
             situacao="Descrição, tipo ou unidade mudou entre publicações — confirmar vigência"
         elif any(p!=por_versao[0] for p in por_versao):
@@ -2839,7 +2961,7 @@ def conferir_precos_publicados(item,versoes):
             observacao="Relatório informa "+u+" sem duração; unidade(s) oficial(is): "+", ".join(sorted(unidades_inferidas))+". Confirme a duração efetivamente realizada."
         linha={"Código do relatório":codigo,"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao}
         for i,(v,p,ref) in enumerate(zip(versoes,por_versao,referencias)):
-            linha[f'{i+1} · {v["data"]}']=" / ".join(formatar_moeda(x) for x in sorted(p)) if p else "Não localizado"
+            linha[f'{i+1} · {v["data"]}']="Leitura indisponível" if falhas[i] else (" / ".join(formatar_preco_oficial(x) for x in sorted(p)) if p else "Não localizado")
             linha[f'Referência {i+1}']=ref or "—"
         linha["Observação"]=observacao
         resultados.append(linha)
@@ -2853,9 +2975,17 @@ def mostrar_publicacoes(versoes,municipio):
     if not versoes:
         st.warning("Nenhuma publicação localizada para esta competência. Valores oficiais não conferidos.")
         return
-    st.success(f"{len(versoes)} publicação(ões) localizada(s), com contagens do PDF conferidas.")
-    st.dataframe(pd.DataFrame([{"Versão":v["titulo"],"Data na capa":v["data"],"Serviços":v["servicos"],"PDF":v["pdf"]} for v in versoes]),hide_index=True,use_container_width=True,column_config={"PDF":st.column_config.LinkColumn("PDF oficial")})
+    st.success(f"{len(versoes)} publicação(ões) localizada(s) no catálogo oficial.")
+    st.dataframe(pd.DataFrame([{"Versão":v["titulo"],"Data de referência":v["data"],"Origem da data":v.get("origem_data","Não confirmada"),"Serviços lidos":v["servicos"],"Leitura":"Indisponível" if v.get("erro_leitura") else ("Parcial — seções não reconhecidas" if v.get("erros_municipios") else "Concluída"),"PDF":v["pdf"]} for v in versoes]),hide_index=True,use_container_width=True,column_config={"PDF":st.column_config.LinkColumn("PDF oficial")})
+    if any(v.get("erro_leitura") or v.get("erros_municipios") for v in versoes):
+        st.caption("Arquivos históricos podem ter seções de formato diferente. A leitura parcial nunca é tratada como ausência de serviço.")
+        for v in versoes:
+            if v.get("erro_leitura"): st.caption(v["titulo"]+": "+v["erro_leitura"])
+            elif v.get("erros_municipios"): st.caption(v["data"]+" — seções excluídas: "+", ".join(v["erros_municipios"]))
     if municipio:
+        if any(leitura_indisponivel_municipio(v,municipio) for v in versoes):
+            st.warning("A leitura de uma ou mais publicações está incompleta para este município. Consulte os PDFs antes de concluir.")
+            return
         alteracoes=comparar_versoes_municipio(versoes,municipio)
         if alteracoes:
             st.caption("Diferenças nas combinações de descrição, tipo e unidade entre publicações; não determinam, por si só, qual é aplicável.")
@@ -2901,7 +3031,7 @@ def render_validacao():
                 st.error(f"Consulta indisponível: {e}")
         consulta=st.session_state.get("consulta_tabelas_competencia")
         if consulta and consulta[0]==mes:
-            st.caption(f"Publicações encontradas para {mes}.")
+            st.caption(f"Resultado de consulta para {mes}.")
             mostrar_publicacoes(consulta[1],municipio)
     configs=[]
     for idx,a in enumerate(arquivos or []):
