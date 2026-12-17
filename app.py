@@ -1,0 +1,2353 @@
+import io
+import hashlib
+import re
+import unicodedata
+from datetime import date
+from difflib import SequenceMatcher
+
+import pandas as pd
+import streamlit as st
+import requests
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
+
+# ============================================================
+# CONFIGURAÇÃO
+# ============================================================
+NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
+VERSAO = "4.0-2027-teste"
+PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
+
+st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
+
+# ============================================================
+# FUNÇÕES BÁSICAS
+# ============================================================
+def normalizar_texto(valor):
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return ""
+    texto = str(valor).strip().lower()
+    texto = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode("ascii")
+    texto = re.sub(r"[^a-z0-9]+", " ", texto)
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+def converter_numero(valor):
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return 0.0
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    texto = str(valor).strip().replace("R$", "").replace(" ", "")
+    if not texto:
+        return 0.0
+    if "," in texto:
+        texto = texto.replace(".", "").replace(",", ".")
+    try:
+        return float(texto)
+    except Exception:
+        return 0.0
+
+
+def formatar_moeda(valor):
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return "—"
+    texto = f"{float(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"R$ {texto}"
+
+
+def formatar_numero(valor, casas=0):
+    return f"{float(valor):,.{casas}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def normalizar_codigo(valor):
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return ""
+    if isinstance(valor, (int, float)) and float(valor).is_integer():
+        return str(int(valor))
+    texto = str(valor).strip().upper().replace(" ", "")
+    if re.fullmatch(r"\d+[\.,]0", texto):
+        texto = texto[:-2]
+    return texto
+
+
+def competencia_valida(texto):
+    return bool(re.fullmatch(r"(0[1-9]|1[0-2])/\d{4}", str(texto).strip()))
+
+
+def competencias_do_periodo(data_inicial, data_final):
+    inicio = pd.Period(data_inicial, freq="M")
+    fim = pd.Period(data_final, freq="M")
+    return [p.strftime("%m/%Y") for p in pd.period_range(inicio, fim, freq="M")]
+
+
+def proximo(a, b, tolerancia=0.02):
+    return abs(float(a) - float(b)) <= tolerancia
+
+
+# ============================================================
+# IDENTIFICAÇÃO DO USUÁRIO E PERFIS DE ACESSO
+# ============================================================
+def usuarios_configurados():
+    try:
+        return st.secrets["usuarios"]
+    except Exception:
+        return {}
+
+
+def obter_usuario_por_nome(nome_selecionado):
+    usuarios = usuarios_configurados()
+    nome_n = str(nome_selecionado or "").strip()
+
+    for usuario_id, config in usuarios.items():
+        nome = str(config.get("nome", usuario_id)).strip()
+
+        if nome == nome_n:
+            return {
+                "login": str(usuario_id),
+                "nome": nome,
+                "perfil": str(config.get("perfil", "Lançador")),
+            }
+
+    return None
+
+
+def usuario_logado_nome():
+    return st.session_state.get("usuario_nome", "")
+
+
+def usuario_logado_perfil():
+    return st.session_state.get("usuario_perfil", "")
+
+
+def fazer_logout():
+    chaves = [
+        "autenticado", "usuario_login", "usuario_nome", "usuario_perfil",
+        "previa_faturamento_drive", "confirmar_substituicao_drive", "confirmar_soma_drive"
+    ]
+    st.session_state.clear()
+    st.rerun()
+
+
+def exigir_login():
+    if st.session_state.get("autenticado", False):
+        return
+
+    st.title("👤 Quem é você?")
+    st.write(
+        "Selecione seu nome para continuar. "
+        "Essa identificação será usada no histórico dos lançamentos."
+    )
+
+    usuarios = usuarios_configurados()
+
+    if not usuarios:
+        st.error("Nenhum usuário foi configurado nos Secrets do Streamlit.")
+        st.code(
+            '[usuarios.isabel]\n'
+            'nome = "Isabel Resende de Almeida"\n'
+            'perfil = "Administrador"'
+        )
+        st.stop()
+
+    nomes = sorted(
+        [
+            str(config.get("nome", usuario_id)).strip()
+            for usuario_id, config in usuarios.items()
+        ]
+    )
+
+    nome_selecionado = st.selectbox(
+        "Nome",
+        ["Selecione seu nome..."] + nomes,
+        index=0,
+    )
+
+    senha = st.text_input("Senha individual", type="password")
+
+    continuar = st.button(
+        "Continuar",
+        type="primary",
+        use_container_width=True,
+    )
+
+    if continuar:
+        if nome_selecionado == "Selecione seu nome...":
+            st.warning("Selecione seu nome para continuar.")
+        else:
+            usuario = obter_usuario_por_nome(nome_selecionado)
+
+            if usuario is None:
+                st.error("Não foi possível identificar o usuário selecionado.")
+            elif not usuarios[usuario["login"]].get("senha") or not __import__("hmac").compare_digest(str(usuarios[usuario["login"]]["senha"]), senha):
+                st.error("Senha incorreta ou não configurada para este usuário.")
+            else:
+                st.session_state["autenticado"] = True
+                st.session_state["usuario_login"] = usuario["login"]
+                st.session_state["usuario_nome"] = usuario["nome"]
+                st.session_state["usuario_perfil"] = usuario["perfil"]
+                st.rerun()
+
+    st.stop()
+
+
+def paginas_permitidas(perfil):
+    todas = [
+        "🏠 Início", "📤 Novo relatório", "🩺 Conferência de médicos e CRM", "🔍 Análise",
+        "💰 Faturamento", "👨‍⚕️ Pesquisa de médicos",
+        "📚 Histórico", "⚙️ Configurações"
+    ]
+
+    permissoes = {
+        "Lançador": [
+            "🏠 Início", "📤 Novo relatório", "🩺 Conferência de médicos e CRM",
+            "🔍 Análise", "💰 Faturamento",
+            "👨‍⚕️ Pesquisa de médicos", "📚 Histórico"
+        ],
+        "Validador": [
+            "🏠 Início", "📤 Novo relatório", "🩺 Conferência de médicos e CRM",
+            "🔍 Análise",
+            "👨‍⚕️ Pesquisa de médicos", "📚 Histórico"
+        ],
+        "Administrador": todas,
+    }
+
+    return permissoes.get(perfil, ["🏠 Início"])
+
+# ============================================================
+# CRM E PROFISSIONAL
+# ============================================================
+def limpar_crm(valor):
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return ""
+    if isinstance(valor, (int, float)) and float(valor).is_integer():
+        return str(int(valor))
+    texto = str(valor).strip()
+    return texto[:-2] if re.fullmatch(r"\d+\.0", texto) else texto
+
+
+def chave_crm(valor):
+    return re.sub(r"\D", "", limpar_crm(valor))
+
+
+def crm_valido(valor):
+    return 4 <= len(chave_crm(valor)) <= 10
+
+
+def chave_profissional(nome, crm):
+    """
+    Identificador interno do profissional.
+
+    - Se houver CRM válido, usa somente os dígitos do CRM.
+    - Se o CRM estiver vazio, usa o nome normalizado como chave alternativa.
+      Assim profissionais sem CRM não são descartados nem agrupados todos
+      em uma única chave vazia.
+    """
+    crm_id = chave_crm(crm)
+    if crm_id:
+        uf = re.search(r"\b(AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO)\b", limpar_crm(crm).upper())
+        return f"{uf.group(1)}:{crm_id}" if uf else crm_id
+
+    nome_id = normalizar_texto(nome)
+    return f"SEMCRM::{nome_id}" if nome_id else ""
+
+
+def profissional_valido(nome, crm):
+    nome_n = normalizar_texto(nome)
+
+    if not nome_n or len(nome_n) < 4 or not re.search(r"[a-z]", nome_n):
+        return False
+
+    # Evita que cabeçalhos, totais ou linhas de empresas/clínicas sejam
+    # interpretados como profissionais quando o CRM estiver em branco.
+    invalidos = [
+        "profissionais", "profissional", "nome completo",
+        "soma", "subtotal", "total", "total geral",
+        "quantidade total", "qtd total", "quant total",
+        "valor total", "relatorio", "servicos medicos", "municipio",
+        "competencia", "consolidado", "clinica", "empresa", "prestador",
+        "desconto", "retencao", "imposto", "iss", "inss"
+    ]
+
+    if any(nome_n.startswith(normalizar_texto(x)) for x in invalidos):
+        return False
+
+    crm_limpo = limpar_crm(crm)
+
+    # CRM preenchido continua precisando ser válido.
+    if crm_limpo:
+        return crm_valido(crm)
+
+    # CRM vazio não elimina o profissional. A existência de produção/valor
+    # será confirmada posteriormente antes de o lançamento ser incluído.
+    return True
+
+# ============================================================
+# CABEÇALHO PRINCIPAL
+# ============================================================
+def linha_e_cabecalho(linha):
+    textos = [normalizar_texto(v) for v in linha]
+    tem_profissional = any("profission" in t for t in textos)
+    tem_crm = any(t == "crm" or t.startswith("crm ") for t in textos)
+    return tem_profissional and tem_crm
+
+
+def localizar_coluna_profissional(linha):
+    for i, valor in enumerate(linha):
+        if "profission" in normalizar_texto(valor):
+            return i
+    return None
+
+
+def localizar_coluna_crm(linha):
+    for i, valor in enumerate(linha):
+        t = normalizar_texto(valor)
+        if t == "crm" or t.startswith("crm "):
+            return i
+    return None
+
+
+def localizar_coluna_exata(linha, nomes):
+    nomes_n = {normalizar_texto(n) for n in nomes}
+    for i, valor in enumerate(linha):
+        if normalizar_texto(valor) in nomes_n:
+            return i
+    return None
+
+
+def localizar_colunas_modelo_generico(cabecalho):
+    return {
+        "codigo": localizar_coluna_exata(cabecalho, ["cod do vinculo", "codigo do vinculo", "cod vinculo", "codigo", "cod"]),
+        "servico": localizar_coluna_exata(cabecalho, ["vinculo contratual utilizado", "vinculo contratual", "servico", "atividade"]),
+        "unidade": localizar_coluna_exata(cabecalho, ["unidade de medida", "unid de medida"]),
+        "quantidade": localizar_coluna_exata(cabecalho, ["quant", "quantidade", "qtd"]),
+        "valor_unitario": localizar_coluna_exata(cabecalho, ["valor unit", "valor unitario", "valor da unidade"]),
+        "valor_bruto": localizar_coluna_exata(cabecalho, ["valor total", "valor bruto", "total bruto"]),
+        "valor_final": localizar_coluna_exata(cabecalho, ["valor total final", "valor liquido", "valor final"]),
+    }
+
+# ============================================================
+# PRODUÇÃO
+# ============================================================
+def classificar_unidade_medida(valor):
+    t = normalizar_texto(valor)
+    if "interconsulta" in t: return "Interconsultas"
+    if "pacote" in t: return "Pacotes"
+    if "plantao" in t: return "Plantoes"
+    if "procedimento" in t: return "Procedimentos"
+    if "exame" in t or "laudo" in t: return "Exames"
+    if "consulta" in t: return "Consultas"
+    if t == "hora" or "horas" in t or t.startswith("hora "): return "Horas"
+    if t == "mes" or "mensal" in t or t.startswith("mes "): return "Meses"
+    if t == "dia" or "diaria" in t or t.startswith("dia "): return "Dias"
+    return None
+
+
+def unidade_por_campo(campo):
+    return {
+        "Plantoes": "PLANTÃO", "Consultas": "CONSULTA", "Procedimentos": "PROCEDIMENTO",
+        "Exames": "EXAME", "Interconsultas": "INTERCONSULTA", "Pacotes": "PACOTE", "Horas": "HORA",
+        "Meses": "MÊS", "Dias": "DIA"
+    }.get(campo, "")
+
+
+def ler_valor_monetario(planilha, numero_linha, coluna):
+    """
+    Lê valores monetários em relatórios onde o cabeçalho fica sobre uma
+    coluna com 'R$' e o número aparece na coluna imediatamente à direita.
+
+    Exemplo:
+        coluna K -> "R$"
+        coluna L -> 28.400,00
+
+    Mantém compatibilidade com relatórios em que o número já está na
+    própria coluna detectada.
+    """
+    if coluna is None:
+        return 0.0
+
+    if coluna < 0 or coluna >= planilha.shape[1]:
+        return 0.0
+
+    valor_original = planilha.iat[numero_linha, coluna]
+    convertido = converter_numero(valor_original)
+
+    if abs(convertido) > 0:
+        return convertido
+
+    texto_original = "" if pd.isna(valor_original) else str(valor_original).strip().upper()
+    pode_deslocar = (
+        not texto_original
+        or texto_original in {"R$", "R＄", "$", "RS"}
+    )
+
+    if not pode_deslocar:
+        return convertido
+
+    # Alguns relatórios separam "R$" e o número em células distintas.
+    # Procura somente nas duas colunas seguintes para não capturar
+    # valores de outro campo distante.
+    for deslocamento in (1, 2):
+        candidata = coluna + deslocamento
+        if candidata >= planilha.shape[1]:
+            break
+
+        valor_candidato = planilha.iat[numero_linha, candidata]
+
+        if valor_parece_numerico(valor_candidato):
+            numero = converter_numero(valor_candidato)
+            if abs(numero) > 0:
+                return numero
+
+        texto_candidato = "" if pd.isna(valor_candidato) else str(valor_candidato).strip().upper()
+
+        # Se houver outro marcador de moeda, continua procurando a próxima.
+        if texto_candidato in {"R$", "R＄", "$", "RS", ""}:
+            continue
+
+        # Encontrou outro conteúdo textual: não atravessa para outro campo.
+        break
+
+    return convertido
+
+
+def valor_parece_numerico(valor):
+    """
+    Identifica números reais da planilha sem confundir textos de data/turno
+    como '12/09/2026 - Diurno' com quantidade.
+    """
+    if valor is None:
+        return False
+
+    if isinstance(valor, bool):
+        return False
+
+    if isinstance(valor, (int, float)):
+        try:
+            return not pd.isna(valor)
+        except Exception:
+            return True
+
+    texto = str(valor).strip()
+
+    if not texto:
+        return False
+
+    texto = (
+        texto
+        .replace("R$", "")
+        .replace(" ", "")
+    )
+
+    # Aceita números no padrão brasileiro e internacional, mas somente
+    # quando a célula inteira representa um número.
+    return bool(
+        re.fullmatch(
+            r"-?\d+(?:[.,]\d+)?",
+            texto,
+        )
+    )
+
+
+def pontuar_coluna_quantidade(
+    planilha,
+    linha_cabecalho,
+    coluna,
+):
+    """
+    Conta quantos valores numéricos aparecem logo abaixo do cabeçalho.
+    Para ao encontrar uma linha de SOMA, evitando invadir o bloco seguinte.
+    """
+    if coluna < 0 or coluna >= planilha.shape[1]:
+        return -1
+
+    inicio = linha_cabecalho + 1
+    fim = min(
+        len(planilha),
+        linha_cabecalho + 18,
+    )
+
+    pontos = 0
+
+    for linha in range(inicio, fim):
+        textos_linha = [
+            normalizar_texto(v)
+            for v in planilha.iloc[linha].tolist()
+        ]
+
+        if any(
+            t.startswith("soma")
+            for t in textos_linha
+            if t
+        ):
+            break
+
+        valor = planilha.iat[
+            linha,
+            coluna,
+        ]
+
+        if valor_parece_numerico(valor):
+            pontos += 1
+
+    return pontos
+
+
+def ajustar_coluna_quantidade(
+    planilha,
+    linha_cabecalho,
+    coluna_detectada,
+    colunas_valor_unitario=None,
+):
+    """
+    Corrige relatórios com cabeçalhos deslocados/mesclados.
+
+    Regra principal:
+    - quando existe uma coluna de VALOR UNITÁRIO logo à direita,
+      a quantidade fica imediatamente à esquerda dela.
+
+    Isso evita confundir o próprio VALOR UNITÁRIO com a quantidade.
+    """
+    colunas_valor_unitario = (
+        colunas_valor_unitario
+        or []
+    )
+
+    # Prioridade: estrutura QUANTIDADE | VALOR UNITÁRIO.
+    candidatos_valor = [
+        coluna
+        for coluna in colunas_valor_unitario
+        if (
+            coluna > coluna_detectada
+            and coluna - coluna_detectada <= 3
+        )
+    ]
+
+    if candidatos_valor:
+        coluna_valor = min(
+            candidatos_valor
+        )
+        coluna_quantidade = (
+            coluna_valor - 1
+        )
+
+        if coluna_quantidade >= 0:
+            return coluna_quantidade
+
+    # Fallback para relatórios sem valor unitário identificado.
+    candidatos = [
+        coluna_detectada,
+    ]
+
+    if coluna_detectada + 1 < planilha.shape[1]:
+        candidatos.append(
+            coluna_detectada + 1
+        )
+
+    pontuacoes = {
+        coluna: pontuar_coluna_quantidade(
+            planilha,
+            linha_cabecalho,
+            coluna,
+        )
+        for coluna in candidatos
+    }
+
+    melhor = max(
+        candidatos,
+        key=lambda coluna: (
+            pontuacoes[coluna],
+            -abs(
+                coluna - coluna_detectada
+            ),
+        ),
+    )
+
+    return melhor
+
+
+def localizar_colunas_producao_multilinha(planilha, linha_cabecalho):
+    resultado = {k: [] for k in [
+        "Plantoes", "Consultas", "Procedimentos", "Exames", "Interconsultas",
+        "Pacotes", "Horas", "Meses", "Dias", "Valor unitario", "Valor bruto", "Valor final"
+    ]}
+    fim = min(linha_cabecalho + 6, len(planilha))
+
+    for coluna in range(planilha.shape[1]):
+        textos = [normalizar_texto(planilha.iat[linha, coluna]) for linha in range(linha_cabecalho, fim)]
+        for t in textos:
+            if not t:
+                continue
+            # Quantitativos: aceita variações como "QUANT. DE 5 HORAS",
+            # "QUANT. DE MÊS" e "QUANT. DE PLANTÃO".
+            tem_quant = ("quant" in t or "qtd" in t or "quantidade" in t)
+
+            if (tem_quant and "hora" in t) or t == "horas":
+                resultado["Horas"].append(coluna)
+            if (tem_quant and "plantao" in t) or t == "plantoes":
+                resultado["Plantoes"].append(coluna)
+            if (tem_quant and "interconsulta" in t) or t == "interconsultas":
+                resultado["Interconsultas"].append(coluna)
+            if (tem_quant and "pacote" in t) or "pacote de consulta" in t or "pacote consultas" in t or t == "pacotes":
+                resultado["Pacotes"].append(coluna)
+            if ((tem_quant and "consulta" in t) or t == "consultas") and "interconsulta" not in t and "pacote" not in t:
+                resultado["Consultas"].append(coluna)
+            if (tem_quant and "procedimento" in t) or t == "procedimentos":
+                resultado["Procedimentos"].append(coluna)
+            if (tem_quant and "exame" in t) or t == "exames":
+                resultado["Exames"].append(coluna)
+            if (tem_quant and re.search(r"\bmes(?:es)?\b", t)) or t == "meses":
+                resultado["Meses"].append(coluna)
+            if (tem_quant and re.search(r"\bdia(?:s)?\b", t)) or t == "dias":
+                resultado["Dias"].append(coluna)
+
+            # Valor unitário: não depende mais de frases exatas. Isso cobre
+            # "VALOR MÊS", "VALOR DE 5 HORAS" e "VALOR PLANTÃO" sem
+            # confundir com VALOR TOTAL/FINAL/BRUTO ou descontos.
+            eh_valor_unitario = (
+                t.startswith("valor")
+                and not any(
+                    termo in t
+                    for termo in [
+                        "total", "final", "bruto", "liquido", "desconto"
+                    ]
+                )
+            )
+
+            if eh_valor_unitario:
+                resultado["Valor unitario"].append(coluna)
+            if t in ["valor total final", "valor final", "valor liquido"]: resultado["Valor final"].append(coluna)
+            elif t in ["valor total", "valor bruto", "total bruto"]: resultado["Valor bruto"].append(coluna)
+
+    # Em alguns relatórios FHEMIG, o título da quantidade fica em uma
+    # célula mesclada à esquerda da coluna onde estão os números.
+    # Ajustamos apenas as colunas de produção; valores financeiros mantêm
+    # a posição original.
+    campos_quantidade = [
+        "Plantoes",
+        "Consultas",
+        "Procedimentos",
+        "Exames",
+        "Interconsultas",
+        "Pacotes",
+        "Horas",
+        "Meses",
+        "Dias",
+    ]
+
+    for campo in campos_quantidade:
+        corrigidas = []
+
+        for coluna in resultado[campo]:
+            corrigidas.append(
+                ajustar_coluna_quantidade(
+                    planilha,
+                    linha_cabecalho,
+                    coluna,
+                    resultado["Valor unitario"],
+                )
+            )
+
+        resultado[campo] = corrigidas
+
+    for campo in resultado:
+        resultado[campo] = list(
+            dict.fromkeys(
+                resultado[campo]
+            )
+        )
+
+    return resultado
+
+# ============================================================
+# NOVO: CÓDIGOS NO TÍTULO DAS ATIVIDADES
+# ============================================================
+def extrair_codigo_servico_titulo(valor):
+    """Ex.: '50. VIDEOLARINGOSCOPIA' -> ('50', 'VIDEOLARINGOSCOPIA')."""
+    if valor is None or (isinstance(valor, float) and pd.isna(valor)):
+        return "", ""
+    texto = str(valor).strip()
+    padroes = [
+        r"^\s*(\d+(?:[\.,]\d+)?)\s*[\.\-\)]\s*(.+?)\s*$",
+        r"^\s*(\d{1,4})\s+([A-Za-zÀ-ÿ].+?)\s*$",
+    ]
+    for padrao in padroes:
+        m = re.match(padrao, texto)
+        if m and re.search(r"[A-Za-zÀ-ÿ]", m.group(2)):
+            return normalizar_codigo(m.group(1)), m.group(2).strip()
+    return "", ""
+
+
+def localizar_titulo_atividade(planilha, linha_cabecalho, coluna_quantidade):
+    """Procura o título numerado da atividade na mesma coluna ou até 2 colunas à esquerda."""
+    inicio = max(0, linha_cabecalho - 4)
+    fim = min(len(planilha), linha_cabecalho + 5)
+    for coluna in [coluna_quantidade, coluna_quantidade - 1, coluna_quantidade - 2]:
+        if coluna < 0 or coluna >= planilha.shape[1]:
+            continue
+        for linha in range(inicio, fim):
+            codigo, servico = extrair_codigo_servico_titulo(planilha.iat[linha, coluna])
+            if codigo:
+                return codigo, servico
+    return "", ""
+
+
+def encontrar_coluna_valor_associada(planilha, linha_cabecalho, coluna_quantidade):
+    fim = min(len(planilha), linha_cabecalho + 6)
+    for coluna in [coluna_quantidade + 1, coluna_quantidade + 2]:
+        if coluna >= planilha.shape[1]:
+            continue
+        for linha in range(linha_cabecalho, fim):
+            t = normalizar_texto(planilha.iat[linha, coluna])
+            if t.startswith("valor ") or t in ["valor", "valor unit", "valor unitario"]:
+                return coluna
+    return None
+
+
+def extrair_atividades_largas(planilha, numero_linha, linha_cabecalho, colunas_producao, nome, crm, nome_arquivo, nome_aba):
+    atividades = []
+    for campo in ["Plantoes", "Consultas", "Procedimentos", "Exames", "Interconsultas", "Pacotes", "Horas", "Meses", "Dias"]:
+        for coluna_qtd in colunas_producao[campo]:
+            quantidade = converter_numero(planilha.iat[numero_linha, coluna_qtd])
+            if quantidade == 0:
+                continue
+
+            codigo, servico = localizar_titulo_atividade(planilha, linha_cabecalho, coluna_qtd)
+            coluna_valor = encontrar_coluna_valor_associada(planilha, linha_cabecalho, coluna_qtd)
+            valor_unitario = ler_valor_monetario(
+                planilha, numero_linha, coluna_valor
+            )
+
+            atividades.append({
+                "Profissional": str(nome).strip(),
+                "CRM": limpar_crm(crm),
+                "CRM_ID": chave_profissional(nome, crm),
+                "Codigo": codigo,
+                "Servico": servico,
+                "Tipo": campo,
+                "Unidade de medida": unidade_por_campo(campo),
+                "Quantidade": quantidade,
+                "Valor unitario": valor_unitario,
+                "Valor bruto": 0.0,
+                "Valor final": 0.0,
+                "Arquivo": nome_arquivo,
+                "Aba": nome_aba,
+                "Linha do Excel": numero_linha + 1,
+            })
+    return atividades
+
+# ============================================================
+# LEITURA DO RELATÓRIO
+# ============================================================
+def engine_planilha_por_nome(nome_arquivo):
+    """Retorna o engine do pandas conforme o formato do relatório."""
+    extensao = str(nome_arquivo or "").strip().lower().rsplit(".", 1)[-1]
+
+    if extensao in {"xlsx", "xlsm"}:
+        return "openpyxl"
+    if extensao == "ods":
+        return "odf"
+
+    raise ValueError(
+        "Formato não suportado. Envie um arquivo Excel (.xlsx/.xlsm) ou ODS (.ods)."
+    )
+
+
+def abrir_planilha_pandas(arquivo_bytes, nome_arquivo, sheet_name=None, header=None, dtype=object):
+    """Abre Excel ou ODS a partir dos bytes do upload."""
+    engine = engine_planilha_por_nome(nome_arquivo)
+    try:
+        return pd.read_excel(
+            io.BytesIO(arquivo_bytes),
+            sheet_name=sheet_name,
+            header=header,
+            dtype=dtype,
+            engine=engine,
+        )
+    except ImportError as erro:
+        if engine == "odf":
+            raise RuntimeError(
+                "Para abrir arquivos ODS, adicione 'odfpy' ao requirements.txt do aplicativo."
+            ) from erro
+        raise
+
+
+def listar_abas_planilha(arquivo_bytes, nome_arquivo):
+    """Lista abas de arquivos Excel ou ODS."""
+    engine = engine_planilha_por_nome(nome_arquivo)
+    try:
+        excel = pd.ExcelFile(io.BytesIO(arquivo_bytes), engine=engine)
+        return excel.sheet_names
+    except ImportError as erro:
+        if engine == "odf":
+            raise RuntimeError(
+                "Para abrir arquivos ODS, adicione 'odfpy' ao requirements.txt do aplicativo."
+            ) from erro
+        raise
+
+def linha_tem_producao_larga(planilha, numero_linha, colunas_prod):
+    """Retorna True quando a linha possui algum quantitativo real de produção."""
+    for campo in ["Plantoes", "Consultas", "Procedimentos", "Exames", "Interconsultas", "Pacotes", "Horas", "Meses", "Dias"]:
+        for coluna in colunas_prod.get(campo, []):
+            if abs(converter_numero(planilha.iat[numero_linha, coluna])) > 0:
+                return True
+    return False
+
+
+def localizar_linha_producao_associada(planilha, numero_linha, coluna_profissional, colunas_prod):
+    """
+    Alguns relatórios lançam a produção na linha da CLÍNICA e deixam o nome/CRM
+    do médico na linha imediatamente abaixo. Nesses casos, associa os quantitativos
+    da clínica ao profissional sem transformar a clínica em um profissional.
+    """
+    if linha_tem_producao_larga(planilha, numero_linha, colunas_prod):
+        return numero_linha
+
+    for deslocamento in (1, 2):
+        candidata = numero_linha - deslocamento
+        if candidata < 0:
+            break
+
+        nome_candidato = normalizar_texto(planilha.iat[candidata, coluna_profissional])
+        if not nome_candidato:
+            continue
+
+        eh_linha_clinica = (
+            nome_candidato.startswith("clinica")
+            or nome_candidato.startswith("empresa")
+            or nome_candidato.startswith("prestador")
+        )
+
+        if eh_linha_clinica and linha_tem_producao_larga(planilha, candidata, colunas_prod):
+            return candidata
+
+        # Se encontramos outra linha textual antes de uma clínica, não atravessamos
+        # blocos para evitar associar produção ao profissional errado.
+        if deslocamento == 1 and not eh_linha_clinica:
+            break
+
+    return numero_linha
+
+
+def ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, nome_aba):
+    planilha = abrir_planilha_pandas(arquivo_bytes, nome_arquivo, sheet_name=nome_aba, header=None, dtype=object)
+
+    if planilha.empty:
+        return pd.DataFrame(), pd.DataFrame(), {
+            "Aba": nome_aba, "Cabeçalhos encontrados": 0, "Lançamentos válidos": 0,
+            "Atividades por código": 0, "Códigos reconhecidos": 0,
+            "Colunas de horas": 0, "Situação": "Aba vazia"
+        }
+
+    cabecalhos = [i for i in range(len(planilha)) if linha_e_cabecalho(planilha.iloc[i].tolist())]
+    registros, atividades = [], []
+    colunas_horas = set()
+
+    for posicao, linha_cabecalho in enumerate(cabecalhos):
+        cabecalho = planilha.iloc[linha_cabecalho].tolist()
+        coluna_profissional = localizar_coluna_profissional(cabecalho)
+        coluna_crm = localizar_coluna_crm(cabecalho)
+        if coluna_profissional is None or coluna_crm is None:
+            continue
+
+        colunas_prod = localizar_colunas_producao_multilinha(planilha, linha_cabecalho)
+        colunas_gen = localizar_colunas_modelo_generico(cabecalho)
+        colunas_horas.update(colunas_prod["Horas"])
+        linha_final = cabecalhos[posicao + 1] if posicao + 1 < len(cabecalhos) else len(planilha)
+
+        for numero_linha in range(linha_cabecalho + 1, linha_final):
+            nome = planilha.iat[numero_linha, coluna_profissional]
+            crm = planilha.iat[numero_linha, coluna_crm]
+
+            if not profissional_valido(nome, crm):
+                continue
+
+            # REGRA DE SEGURANÇA PARA CRM VAZIO:
+            # aceita o profissional sem CRM somente quando a própria linha
+            # (ou a linha de clínica associada) possui produção quantitativa real.
+            # Isso impede que rodapés como "DESCONTO 2%" ou retenções sejam
+            # interpretados como profissionais apenas porque possuem valor financeiro.
+            if not limpar_crm(crm):
+                linha_teste = localizar_linha_producao_associada(
+                    planilha, numero_linha, coluna_profissional, colunas_prod
+                )
+
+                tem_producao_sem_crm = linha_tem_producao_larga(
+                    planilha, linha_teste, colunas_prod
+                )
+
+                if not tem_producao_sem_crm:
+                    quantidade_generica_teste = (
+                        converter_numero(
+                            planilha.iat[linha_teste, colunas_gen["quantidade"]]
+                        )
+                        if colunas_gen["quantidade"] is not None
+                        else 0.0
+                    )
+                    tem_producao_sem_crm = abs(quantidade_generica_teste) > 0
+
+                if not tem_producao_sem_crm:
+                    continue
+
+            producao = {k: 0.0 for k in ["Plantoes", "Consultas", "Procedimentos", "Exames", "Interconsultas", "Pacotes", "Horas", "Meses", "Dias"]}
+
+            # Alguns municípios lançam a quantidade/valor na linha da CLÍNICA
+            # e informam o médico + CRM logo abaixo. Para esses relatórios,
+            # usamos a linha da clínica como origem dos números, mas mantemos
+            # o profissional da linha atual como responsável pelo lançamento.
+            linha_producao = localizar_linha_producao_associada(
+                planilha, numero_linha, coluna_profissional, colunas_prod
+            )
+
+            # Modelo largo: soma os quantitativos na linha efetiva de produção.
+            for campo in producao:
+                for coluna in colunas_prod[campo]:
+                    producao[campo] += converter_numero(planilha.iat[linha_producao, coluna])
+
+            # Modelo largo: cria atividades apenas quando existe quantidade lançada.
+            atividades_linha = extrair_atividades_largas(
+                planilha, linha_producao, linha_cabecalho, colunas_prod,
+                nome, crm, nome_arquivo, nome_aba
+            )
+            atividades.extend(atividades_linha)
+
+            # Modelo genérico (UNIDADE DE MEDIDA + QUANT + CÓDIGO).
+            codigo = planilha.iat[linha_producao, colunas_gen["codigo"]] if colunas_gen["codigo"] is not None else ""
+            servico = planilha.iat[linha_producao, colunas_gen["servico"]] if colunas_gen["servico"] is not None else ""
+            unidade = planilha.iat[linha_producao, colunas_gen["unidade"]] if colunas_gen["unidade"] is not None else ""
+            quantidade = converter_numero(planilha.iat[linha_producao, colunas_gen["quantidade"]]) if colunas_gen["quantidade"] is not None else 0.0
+            categoria = classificar_unidade_medida(unidade)
+
+            if categoria and quantidade != 0:
+                producao[categoria] += quantidade
+
+            valor_unitario = ler_valor_monetario(
+                planilha, linha_producao, colunas_gen["valor_unitario"]
+            )
+            valor_bruto = ler_valor_monetario(
+                planilha, linha_producao, colunas_gen["valor_bruto"]
+            )
+            valor_final = ler_valor_monetario(
+                planilha, linha_producao, colunas_gen["valor_final"]
+            )
+
+            codigo_n = "" if pd.isna(codigo) else normalizar_codigo(codigo)
+            servico_n = "" if pd.isna(servico) else str(servico).strip()
+            unidade_n = "" if pd.isna(unidade) else str(unidade).strip()
+
+            if quantidade != 0 and (codigo_n or servico_n or categoria):
+                atividades.append({
+                    "Profissional": str(nome).strip(), "CRM": limpar_crm(crm), "CRM_ID": chave_profissional(nome, crm),
+                    "Codigo": codigo_n, "Servico": servico_n, "Tipo": categoria or "",
+                    "Unidade de medida": unidade_n, "Quantidade": quantidade,
+                    "Valor unitario": valor_unitario, "Valor bruto": valor_bruto, "Valor final": valor_final,
+                    "Arquivo": nome_arquivo, "Aba": nome_aba, "Linha do Excel": numero_linha + 1,
+                })
+
+            # Só considera o médico como "com lançamento" quando existe produção real
+            # ou algum valor financeiro preenchido naquela linha.
+            tem_producao = any(
+                abs(converter_numero(valor)) > 0
+                for valor in producao.values()
+            )
+
+            tem_valor = (
+                abs(converter_numero(valor_bruto)) > 0
+                or abs(converter_numero(valor_final)) > 0
+            )
+
+            tem_atividade = bool(atividades_linha) or (
+                quantidade != 0 and (codigo_n or servico_n or categoria)
+            )
+
+            if tem_producao or tem_valor or tem_atividade:
+                registros.append({
+                    "Profissional": str(nome).strip(),
+                    "CRM": limpar_crm(crm),
+                    "CRM_ID": chave_profissional(nome, crm),
+                    "Arquivo": nome_arquivo,
+                    "Aba": nome_aba,
+                    "Linha do Excel": numero_linha + 1,
+                    **producao,
+                    "Valor bruto": valor_bruto,
+                    "Valor final": valor_final,
+                })
+
+    dados = pd.DataFrame(registros)
+    atividades_df = pd.DataFrame(atividades)
+    codigos_ok = int(atividades_df["Codigo"].astype(str).str.strip().ne("").sum()) if not atividades_df.empty else 0
+
+    diagnostico = {
+        "Aba": nome_aba,
+        "Cabeçalhos encontrados": len(cabecalhos),
+        "Lançamentos válidos": len(dados),
+        "Atividades por código": len(atividades_df),
+        "Códigos reconhecidos": codigos_ok,
+        "Colunas de horas": len(colunas_horas),
+        "Situação": "OK" if cabecalhos else "Cabeçalho não reconhecido",
+    }
+    return dados, atividades_df, diagnostico
+
+
+def sugerir_abas(nomes_abas, competencia_inicial, competencia_final):
+    """
+    Sugere as abas correspondentes à competência informada.
+
+    Os relatórios podem nomear as abas por número ("09") ou por mês em
+    português ("Set", "Setembro", "Ago-Esp", etc.). A versão anterior
+    procurava apenas o número do mês e, quando não encontrava, selecionava
+    a primeira aba do arquivo — por isso um relatório de setembro podia
+    acabar sendo lido como janeiro.
+    """
+    if len(nomes_abas) == 1:
+        return nomes_abas
+
+    mapa_meses = {
+        1: ("01", "jan", "janeiro"),
+        2: ("02", "fev", "fevereiro"),
+        3: ("03", "mar", "marco"),
+        4: ("04", "abr", "abril"),
+        5: ("05", "mai", "maio"),
+        6: ("06", "jun", "junho"),
+        7: ("07", "jul", "julho"),
+        8: ("08", "ago", "agosto"),
+        9: ("09", "set", "setembro"),
+        10: ("10", "out", "outubro"),
+        11: ("11", "nov", "novembro"),
+        12: ("12", "dez", "dezembro"),
+    }
+
+    meses_periodo = []
+    for competencia in [competencia_inicial, competencia_final]:
+        try:
+            mes = int(str(competencia).strip().split("/")[0])
+            if mes not in meses_periodo:
+                meses_periodo.append(mes)
+        except Exception:
+            pass
+
+    candidatos = []
+    for aba in nomes_abas:
+        aba_n = normalizar_texto(aba)
+        if aba_n == "modelo":
+            continue
+
+        palavras = set(aba_n.split())
+        encontrou = False
+
+        for mes in meses_periodo:
+            for token in mapa_meses.get(mes, ()):
+                token_n = normalizar_texto(token)
+
+                # Abreviações e nomes por extenso são comparados por palavra;
+                # números também aceitam nomes como "09-2026".
+                if token_n.isdigit():
+                    if re.search(rf"(^|\\D){re.escape(token_n)}(\\D|$)", aba_n):
+                        encontrou = True
+                        break
+                elif token_n in palavras:
+                    encontrou = True
+                    break
+
+            if encontrou:
+                break
+
+        if encontrou:
+            candidatos.append(aba)
+
+    if candidatos:
+        return candidatos
+
+    # Fallback seguro: não escolhe silenciosamente Janeiro para outra
+    # competência. Mantém uma única sugestão apenas quando não há como
+    # identificar o mês pelo nome da aba.
+    for aba in nomes_abas:
+        if normalizar_texto(aba) != "modelo":
+            return [aba]
+
+    return [nomes_abas[0]]
+
+
+def processar_relatorio(arquivo_bytes, nome_arquivo, abas):
+    resumos, atividades, diagnosticos = [], [], []
+    for aba in abas:
+        try:
+            dados_aba, atividades_aba, diagnostico = ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, aba)
+            diagnosticos.append(diagnostico)
+            if not dados_aba.empty: resumos.append(dados_aba)
+            if not atividades_aba.empty: atividades.append(atividades_aba)
+        except Exception as erro:
+            diagnosticos.append({
+                "Aba": aba, "Cabeçalhos encontrados": 0, "Lançamentos válidos": 0,
+                "Atividades por código": 0, "Códigos reconhecidos": 0,
+                "Colunas de horas": 0, "Situação": f"ERRO: {erro}"
+            })
+    dados = pd.concat(resumos, ignore_index=True) if resumos else pd.DataFrame()
+    atividades_df = pd.concat(atividades, ignore_index=True) if atividades else pd.DataFrame()
+    return dados, atividades_df, pd.DataFrame(diagnosticos)
+
+
+@st.cache_data(show_spinner=False, max_entries=40)
+def listar_abas_planilha_cache(arquivo_bytes, nome_arquivo, parser_version=PARSER_VERSION):
+    # O nome do arquivo entra na chave porque define se o engine é Excel ou ODS.
+    return listar_abas_planilha(arquivo_bytes, nome_arquivo)
+
+
+@st.cache_data(show_spinner=False, max_entries=40)
+def processar_relatorio_cache(arquivo_bytes, nome_arquivo, abas, parser_version=PARSER_VERSION):
+    # parser_version entra na chave do cache e evita reutilizar leitura antiga.
+    return processar_relatorio(
+        arquivo_bytes,
+        nome_arquivo,
+        list(abas),
+    )
+
+
+def resumo_por_arquivo(dados, atividades):
+    arquivos = []
+
+    if dados is not None and not dados.empty and "Arquivo" in dados.columns:
+        arquivos.extend(
+            dados["Arquivo"].dropna().astype(str).unique().tolist()
+        )
+
+    if atividades is not None and not atividades.empty and "Arquivo" in atividades.columns:
+        arquivos.extend(
+            atividades["Arquivo"].dropna().astype(str).unique().tolist()
+        )
+
+    arquivos = list(dict.fromkeys(arquivos))
+    linhas = []
+
+    for nome_arquivo in arquivos:
+        dados_arq = (
+            dados[dados["Arquivo"].astype(str) == nome_arquivo].copy()
+            if dados is not None and not dados.empty and "Arquivo" in dados.columns
+            else pd.DataFrame()
+        )
+
+        atividades_arq = (
+            atividades[atividades["Arquivo"].astype(str) == nome_arquivo].copy()
+            if atividades is not None and not atividades.empty and "Arquivo" in atividades.columns
+            else pd.DataFrame()
+        )
+
+        resumo = resumo_faturamento(
+            dados_arq,
+            atividades_arq,
+        )
+
+        linhas.append({
+            "Arquivo": nome_arquivo,
+            "Valor total": resumo["Valor total"],
+            "Plantões": resumo["Plantoes"],
+            "Consultas faturamento": resumo["Consultas faturamento"],
+            "Horas": resumo["Horas"],
+            "Quant. mês": resumo["Meses"],
+            "Pacotes": resumo["Pacotes"],
+            "Quant. dia": resumo["Dias"],
+            "Profissionais únicos": resumo["Profissionais"],
+        })
+
+    return pd.DataFrame(linhas)
+
+# ============================================================
+# RELATÓRIOS ANALISADOS NA SESSÃO
+# ============================================================
+def id_relatorio_sessao(nome_arquivo, arquivo_bytes):
+    assinatura = hashlib.sha1(arquivo_bytes).hexdigest()[:10]
+    return f"{PARSER_VERSION}::{nome_arquivo}::{assinatura}"
+
+
+def relatorios_analisados_sessao():
+    return st.session_state.setdefault("relatorios_analisados", {})
+
+
+def rotulo_relatorio_sessao(relatorio_id, relatorio):
+    return (
+        f"{relatorio.get('arquivo', 'Relatório')} | "
+        f"{relatorio.get('municipio', '')} | "
+        f"{relatorio.get('competencia', '')}"
+    )
+
+
+def ativar_relatorio_sessao(relatorio_id):
+    relatorios = relatorios_analisados_sessao()
+    if relatorio_id not in relatorios:
+        return False
+
+    relatorio = relatorios[relatorio_id]
+    st.session_state.update({
+        "relatorio_ativo_id": relatorio_id,
+        "dados_relatorio": relatorio["dados"],
+        "atividades_relatorio": relatorio["atividades"],
+        "diagnostico_relatorio": relatorio["diagnostico"],
+        "municipio_relatorio": relatorio["municipio"],
+        "responsavel_relatorio": relatorio["responsavel"],
+        "observacoes_relatorio": relatorio["observacoes"],
+        "data_inicial_relatorio": relatorio["data_inicial"],
+        "data_final_relatorio": relatorio["data_final"],
+        "periodo_relatorio": relatorio["periodo"],
+        "competencia_faturamento": relatorio["competencia"],
+        "arquivo_relatorio_atual": relatorio["arquivo"],
+    })
+    return True
+
+
+def combinar_relatorios_para_faturamento(ids_selecionados):
+    relatorios = relatorios_analisados_sessao()
+    selecionados = [
+        relatorios[rid]
+        for rid in ids_selecionados
+        if rid in relatorios
+    ]
+
+    if not selecionados:
+        return None
+
+    municipios = {normalizar_texto(r.get("municipio", "")) for r in selecionados}
+    competencias = {str(r.get("competencia", "")).strip() for r in selecionados}
+
+    if len(municipios) != 1:
+        raise ValueError(
+            "Para somar no faturamento, selecione somente relatórios do mesmo município/ente."
+        )
+    if len(competencias) != 1:
+        raise ValueError(
+            "Para somar no faturamento, selecione somente relatórios da mesma competência."
+        )
+
+    dados_lista = [
+        r["dados"] for r in selecionados
+        if r.get("dados") is not None and not r["dados"].empty
+    ]
+    atividades_lista = [
+        r["atividades"] for r in selecionados
+        if r.get("atividades") is not None and not r["atividades"].empty
+    ]
+
+    dados = pd.concat(dados_lista, ignore_index=True) if dados_lista else pd.DataFrame()
+    atividades = pd.concat(atividades_lista, ignore_index=True) if atividades_lista else pd.DataFrame()
+    resumo = resumo_faturamento(dados, atividades)
+
+    por_relatorio = []
+    for r in selecionados:
+        ri = resumo_faturamento(r["dados"], r["atividades"])
+        por_relatorio.append({
+            "Arquivo": r["arquivo"],
+            "Município / Ente": r["municipio"],
+            "Competência": r["competencia"],
+            "Valor total": ri["Valor total"],
+            "Plantões": ri["Plantoes"],
+            "Consultas faturamento": ri["Consultas faturamento"],
+            "Horas": ri["Horas"],
+            "Quant. mês": ri["Meses"],
+            "Pacotes": ri["Pacotes"],
+            "Quant. dia": ri["Dias"],
+            "Profissionais no relatório": ri["Profissionais"],
+        })
+
+    return {
+        "selecionados": selecionados,
+        "dados": dados,
+        "atividades": atividades,
+        "resumo": resumo,
+        "por_relatorio": pd.DataFrame(por_relatorio),
+        "municipio": selecionados[0]["municipio"],
+        "competencia": selecionados[0]["competencia"],
+    }
+
+
+# ============================================================
+# RESUMOS DA TELA
+# ============================================================
+def contar_profissionais_unicos(dados):
+    return 0 if dados.empty else dados["CRM_ID"].nunique()
+
+
+def localizar_crms_com_varios_lancamentos(dados):
+    if dados.empty:
+        return pd.DataFrame()
+    contagem = dados.groupby("CRM_ID").size()
+    resultado = []
+    for crm_id, qtd in contagem[contagem > 1].items():
+        grupo = dados[dados["CRM_ID"] == crm_id]
+        resultado.append({
+            "CRM": grupo.iloc[0]["CRM"],
+            "Quantidade de lançamentos": int(qtd),
+            "Nome(s) encontrado(s)": " | ".join(dict.fromkeys(grupo["Profissional"].tolist())),
+        })
+    return pd.DataFrame(resultado)
+
+
+def medicos_com_lancamento(dados):
+    """
+    Retorna apenas médicos com lançamento real e soma toda a produção
+    do mesmo CRM, mesmo quando o profissional aparece em mais de um bloco.
+    """
+    colunas_saida = [
+        "Profissional",
+        "CRM",
+        "CRM_ID",
+        "Quantidade de linhas",
+        "Plantoes",
+        "Consultas",
+        "Procedimentos",
+        "Exames",
+        "Interconsultas",
+        "Pacotes",
+        "Horas",
+        "Meses",
+        "Dias",
+        "Valor bruto",
+        "Valor final",
+    ]
+
+    if dados is None or dados.empty:
+        return pd.DataFrame(
+            columns=colunas_saida
+        )
+
+    base = dados.copy()
+
+    colunas_producao = [
+        "Plantoes",
+        "Consultas",
+        "Procedimentos",
+        "Exames",
+        "Interconsultas",
+        "Pacotes",
+        "Horas",
+        "Meses",
+        "Dias",
+        "Valor bruto",
+        "Valor final",
+    ]
+
+    for coluna in colunas_producao:
+        if coluna not in base.columns:
+            base[coluna] = 0
+
+        base[coluna] = pd.to_numeric(
+            base[coluna],
+            errors="coerce",
+        ).fillna(0)
+
+    mascara = (
+        base[colunas_producao]
+        .abs()
+        .sum(axis=1)
+        > 0
+    )
+
+    base = base[
+        mascara
+    ].copy()
+
+    if base.empty:
+        return pd.DataFrame(
+            columns=colunas_saida
+        )
+
+    agregacoes = {
+        "Profissional": (
+            "Profissional",
+            "first",
+        ),
+        "Quantidade de linhas": (
+            "Profissional",
+            "size",
+        ),
+    }
+
+    for coluna in colunas_producao:
+        agregacoes[coluna] = (
+            coluna,
+            "sum",
+        )
+
+    resultado = (
+        base.groupby(
+            [
+                "CRM_ID",
+                "CRM",
+            ],
+            dropna=False,
+            as_index=False,
+        )
+        .agg(
+            **agregacoes
+        )
+    )
+
+    return resultado[
+        colunas_saida
+    ].sort_values(
+        [
+            "Profissional",
+            "CRM",
+        ],
+        kind="stable",
+    ).reset_index(
+        drop=True
+    )
+
+
+def mostrar_analise(dados, atividades, diagnostico):
+    if dados is None or dados.empty:
+        st.error("Nenhum profissional válido foi identificado.")
+        if diagnostico is not None:
+            st.dataframe(diagnostico, use_container_width=True, hide_index=True)
+        return
+
+    medicos_ativos = medicos_com_lancamento(dados)
+
+    c1, c2 = st.columns(2)
+    c1.metric(
+        "👨‍⚕️ Médicos com lançamento",
+        len(medicos_ativos),
+    )
+    c2.metric(
+        "📄 Linhas com lançamento",
+        len(dados),
+    )
+
+    st.subheader("👨‍⚕️ Médicos que realmente tiveram lançamento")
+    if medicos_ativos.empty:
+        st.warning("Nenhum médico com produção/valor lançado foi identificado.")
+    else:
+        colunas_medicos = [
+            "Profissional",
+            "CRM",
+        ]
+
+        colunas_quantitativas = [
+            "Plantoes",
+            "Consultas",
+            "Procedimentos",
+            "Exames",
+            "Interconsultas",
+            "Pacotes",
+            "Horas",
+            "Meses",
+            "Dias",
+        ]
+
+        # Mostra apenas os tipos de produção que realmente aparecem
+        # no relatório, evitando uma tabela cheia de zeros.
+        for coluna in colunas_quantitativas:
+            if (
+                coluna in medicos_ativos.columns
+                and pd.to_numeric(
+                    medicos_ativos[coluna],
+                    errors="coerce",
+                ).fillna(0).abs().sum() > 0
+            ):
+                colunas_medicos.append(
+                    coluna
+                )
+
+        if (
+            "Valor bruto"
+            in medicos_ativos.columns
+            and pd.to_numeric(
+                medicos_ativos["Valor bruto"],
+                errors="coerce",
+            ).fillna(0).abs().sum() > 0
+        ):
+            colunas_medicos.append(
+                "Valor bruto"
+            )
+
+        colunas_medicos.append(
+            "Quantidade de linhas"
+        )
+
+        tabela_medicos = (
+            medicos_ativos[
+                colunas_medicos
+            ].copy()
+        )
+
+        renomear_medicos = {
+            "Plantoes": "Plantões",
+            "Meses": "Quant. mês",
+            "Dias": "Quant. dia",
+            "Valor bruto": "Valor bruto",
+            "Quantidade de linhas": "Lançamentos",
+        }
+
+        tabela_medicos = tabela_medicos.rename(
+            columns=renomear_medicos
+        )
+
+        st.dataframe(
+            tabela_medicos,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.subheader("📊 Produção encontrada")
+    plantoes = dados["Plantoes"].sum()
+    consultas = dados["Consultas"].sum()
+    procedimentos = dados["Procedimentos"].sum()
+    exames = dados["Exames"].sum()
+    interconsultas = dados["Interconsultas"].sum()
+    pacotes = dados["Pacotes"].sum()
+    horas = dados["Horas"].sum()
+    valor_bruto = dados["Valor bruto"].sum()
+    valor_final = dados["Valor final"].sum()
+    consultas_faturamento = consultas + procedimentos + exames + interconsultas
+
+    l1 = st.columns(4)
+    l1[0].metric("Plantões", formatar_numero(plantoes))
+    l1[1].metric("Consultas", formatar_numero(consultas))
+    l1[2].metric("Procedimentos", formatar_numero(procedimentos))
+    l1[3].metric("Exames", formatar_numero(exames))
+
+    l2 = st.columns(4)
+    l2[0].metric("Interconsultas", formatar_numero(interconsultas))
+    l2[1].metric("Pacotes", formatar_numero(pacotes))
+    l2[2].metric("Horas", formatar_numero(horas, 2))
+    l2[3].metric("Consultas p/ faturamento", formatar_numero(consultas_faturamento))
+
+    l3 = st.columns(2)
+    l3[0].metric("💰 Valor bruto encontrado", formatar_moeda(valor_bruto))
+    l3[1].metric("💰 Valor final encontrado", formatar_moeda(valor_final) if valor_final else "Não informado")
+
+    st.subheader("🔢 Atividades e códigos identificados")
+    if atividades is None or atividades.empty:
+        st.warning("Nenhuma atividade por código foi identificada.")
+    else:
+        codigos_ok = int(atividades["Codigo"].astype(str).str.strip().ne("").sum())
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Atividades encontradas", len(atividades))
+        m2.metric("Códigos reconhecidos", codigos_ok)
+        m3.metric("Códigos não reconhecidos", len(atividades) - codigos_ok)
+
+        st.dataframe(
+            atividades[["Profissional", "CRM", "Codigo", "Servico", "Tipo", "Unidade de medida", "Quantidade", "Valor unitario", "Aba", "Linha do Excel"]],
+            use_container_width=True, hide_index=True
+        )
+
+    with st.expander("📋 Resumo por linha do relatório"):
+        st.dataframe(
+            dados[["Profissional", "CRM", "Plantoes", "Consultas", "Procedimentos", "Exames", "Interconsultas", "Pacotes", "Horas", "Valor bruto", "Valor final", "Aba", "Linha do Excel"]],
+            use_container_width=True, hide_index=True
+        )
+
+    varios = localizar_crms_com_varios_lancamentos(dados)
+    if not varios.empty:
+        with st.expander("Ver CRMs com mais de um lançamento"):
+            st.dataframe(varios, use_container_width=True, hide_index=True)
+
+    with st.expander("🔧 Diagnóstico da leitura"):
+        st.dataframe(diagnostico, use_container_width=True, hide_index=True)
+
+# ============================================================
+# FATURAMENTO AUTOMÁTICO
+# ============================================================
+
+def mes_nome_portugues(numero_mes):
+    nomes = {
+        1: "JANEIRO", 2: "FEVEREIRO", 3: "MARÇO", 4: "ABRIL",
+        5: "MAIO", 6: "JUNHO", 7: "JULHO", 8: "AGOSTO",
+        9: "SETEMBRO", 10: "OUTUBRO", 11: "NOVEMBRO", 12: "DEZEMBRO",
+    }
+    return nomes.get(int(numero_mes), "")
+
+
+def somar_coluna_segura(dados, coluna):
+    if dados is None or dados.empty or coluna not in dados.columns:
+        return 0.0
+    return float(pd.to_numeric(dados[coluna], errors="coerce").fillna(0).sum())
+
+
+def calcular_detalhes_valor_total_faturamento(atividades, dados):
+    """
+    Calcula o valor que deve ir para o faturamento e mantém as duas fontes
+    para conferência.
+
+    Regra:
+    1) Se o relatório trouxe VALOR BRUTO/TOTAL por linha, esse valor é oficial
+       para o lançamento.
+    2) Somente quando o relatório não trouxe valor bruto utilizamos
+       QUANTIDADE x VALOR UNITÁRIO das atividades.
+    """
+    valor_bruto_relatorio = round(
+        somar_coluna_segura(
+            dados,
+            "Valor bruto",
+        ),
+        2,
+    )
+
+    valor_calculado_atividades = 0.0
+
+    if atividades is not None and not atividades.empty:
+        for _, linha in atividades.iterrows():
+            valor_bruto = converter_numero(
+                linha.get(
+                    "Valor bruto",
+                    0,
+                )
+            )
+            quantidade = converter_numero(
+                linha.get(
+                    "Quantidade",
+                    0,
+                )
+            )
+            valor_unitario = converter_numero(
+                linha.get(
+                    "Valor unitario",
+                    0,
+                )
+            )
+
+            if valor_bruto > 0:
+                valor_calculado_atividades += valor_bruto
+            elif quantidade > 0 and valor_unitario > 0:
+                valor_calculado_atividades += (
+                    quantidade * valor_unitario
+                )
+
+    valor_calculado_atividades = round(
+        valor_calculado_atividades,
+        2,
+    )
+
+    if valor_bruto_relatorio > 0:
+        valor_total = valor_bruto_relatorio
+        fonte = "Valor bruto informado no relatório"
+    else:
+        valor_total = valor_calculado_atividades
+        fonte = "Quantidade x valor unitário"
+
+    return {
+        "valor_total": round(valor_total, 2),
+        "valor_bruto_relatorio": valor_bruto_relatorio,
+        "valor_calculado_atividades": valor_calculado_atividades,
+        "fonte": fonte,
+    }
+
+
+def calcular_valor_total_faturamento(atividades, dados):
+    return calcular_detalhes_valor_total_faturamento(
+        atividades,
+        dados,
+    )["valor_total"]
+
+
+def montar_historico_medicos(dados, atividades):
+    """
+    Monta o histórico permanente de médicos a partir apenas das linhas
+    que realmente possuem produção/valor. O arquivo original não é salvo.
+    """
+    if dados is None or dados.empty:
+        return []
+
+    base = dados.copy()
+
+    colunas_numericas = [
+        "Plantoes",
+        "Consultas",
+        "Procedimentos",
+        "Exames",
+        "Interconsultas",
+        "Pacotes",
+        "Horas",
+        "Meses",
+        "Dias",
+        "Valor bruto",
+        "Valor final",
+    ]
+
+    for coluna in colunas_numericas:
+        if coluna not in base.columns:
+            base[coluna] = 0
+        base[coluna] = pd.to_numeric(
+            base[coluna],
+            errors="coerce",
+        ).fillna(0)
+
+    # Agrupa descrições/códigos e calcula o valor real por linha.
+    # Em vários modelos "largos", o relatório não possui uma coluna simples
+    # de VALOR TOTAL por médico. Nesses casos, o valor é QUANTIDADE x VALOR UNITÁRIO.
+    detalhes_por_linha = {}
+    valores_por_linha = {}
+
+    if atividades is not None and not atividades.empty:
+        atividades_base = atividades.copy()
+
+        for _, atividade in atividades_base.iterrows():
+            chave = (
+                str(atividade.get("Arquivo", "")),
+                str(atividade.get("Aba", "")),
+                int(converter_numero(atividade.get("Linha do Excel", 0))),
+                str(atividade.get("CRM_ID", "")),
+            )
+
+            codigo = str(atividade.get("Codigo", "") or "").strip()
+            servico = str(atividade.get("Servico", "") or "").strip()
+            tipo = str(atividade.get("Tipo", "") or "").strip()
+            quantidade = converter_numero(
+                atividade.get("Quantidade", 0)
+            )
+            valor_unitario_atividade = converter_numero(
+                atividade.get("Valor unitario", 0)
+            )
+            valor_bruto_atividade = converter_numero(
+                atividade.get("Valor bruto", 0)
+            )
+
+            if abs(valor_bruto_atividade) > 0:
+                valor_atividade = valor_bruto_atividade
+            elif abs(quantidade) > 0 and abs(valor_unitario_atividade) > 0:
+                valor_atividade = quantidade * valor_unitario_atividade
+            else:
+                valor_atividade = 0.0
+
+            if abs(valor_atividade) > 0:
+                valores_por_linha[chave] = (
+                    valores_por_linha.get(chave, 0.0)
+                    + valor_atividade
+                )
+
+            partes = []
+
+            if codigo:
+                partes.append(codigo)
+            if servico:
+                partes.append(servico)
+            elif tipo:
+                partes.append(tipo)
+
+            descricao = " - ".join(partes)
+
+            if quantidade:
+                if descricao:
+                    descricao += f" ({formatar_numero(quantidade, 2)})"
+                else:
+                    descricao = f"Quantidade {formatar_numero(quantidade, 2)}"
+
+            if descricao:
+                detalhes_por_linha.setdefault(
+                    chave,
+                    []
+                ).append(descricao)
+
+    historico = []
+
+    for _, linha in base.iterrows():
+        if not any(
+            abs(converter_numero(linha.get(coluna, 0))) > 0
+            for coluna in colunas_numericas
+        ):
+            continue
+
+        chave = (
+            str(linha.get("Arquivo", "")),
+            str(linha.get("Aba", "")),
+            int(converter_numero(linha.get("Linha do Excel", 0))),
+            str(linha.get("CRM_ID", "")),
+        )
+
+        detalhes = list(
+            dict.fromkeys(
+                detalhes_por_linha.get(
+                    chave,
+                    []
+                )
+            )
+        )
+
+        valor_bruto_linha = converter_numero(
+            linha.get("Valor bruto", 0)
+        )
+
+        # Se o relatório tiver um VALOR TOTAL explícito, preserva esse valor.
+        # Caso contrário, usa a soma das atividades da linha.
+        if abs(valor_bruto_linha) <= 0:
+            valor_bruto_linha = valores_por_linha.get(
+                chave,
+                0.0,
+            )
+
+        historico.append({
+            "profissional": str(
+                linha.get("Profissional", "")
+            ).strip(),
+            "crm": str(
+                linha.get("CRM", "")
+            ).strip(),
+            "arquivo": str(
+                linha.get("Arquivo", "")
+            ).strip(),
+            "aba": str(
+                linha.get("Aba", "")
+            ).strip(),
+            "linha_excel": int(
+                converter_numero(
+                    linha.get("Linha do Excel", 0)
+                )
+            ),
+            "plantoes": float(
+                converter_numero(
+                    linha.get("Plantoes", 0)
+                )
+            ),
+            "consultas": float(
+                converter_numero(
+                    linha.get("Consultas", 0)
+                )
+            ),
+            "procedimentos": float(
+                converter_numero(
+                    linha.get("Procedimentos", 0)
+                )
+            ),
+            "exames": float(
+                converter_numero(
+                    linha.get("Exames", 0)
+                )
+            ),
+            "interconsultas": float(
+                converter_numero(
+                    linha.get("Interconsultas", 0)
+                )
+            ),
+            "pacotes": float(
+                converter_numero(
+                    linha.get("Pacotes", 0)
+                )
+            ),
+            "horas": float(
+                converter_numero(
+                    linha.get("Horas", 0)
+                )
+            ),
+            "meses": float(
+                converter_numero(
+                    linha.get("Meses", 0)
+                )
+            ),
+            "dias": float(
+                converter_numero(
+                    linha.get("Dias", 0)
+                )
+            ),
+            "valor_bruto": round(
+                float(valor_bruto_linha),
+                2,
+            ),
+            "valor_final": float(
+                converter_numero(
+                    linha.get("Valor final", 0)
+                )
+            ),
+            "atividades": " | ".join(
+                detalhes
+            ),
+        })
+
+    return historico
+
+
+def resumo_faturamento(dados, atividades):
+    consultas_faturamento = (
+        somar_coluna_segura(dados, "Consultas")
+        + somar_coluna_segura(dados, "Procedimentos")
+        + somar_coluna_segura(dados, "Exames")
+        + somar_coluna_segura(dados, "Interconsultas")
+    )
+
+    profissionais = 0
+    if dados is not None and not dados.empty and "CRM_ID" in dados.columns:
+        ativos = medicos_com_lancamento(dados)
+        if not ativos.empty:
+            profissionais = int(
+                ativos["CRM_ID"]
+                .astype(str)
+                .str.strip()
+                .replace("", pd.NA)
+                .dropna()
+                .nunique()
+            )
+
+    detalhes_valor = calcular_detalhes_valor_total_faturamento(
+        atividades,
+        dados,
+    )
+
+    return {
+        "Valor total": detalhes_valor["valor_total"],
+        "Valor bruto relatório": detalhes_valor["valor_bruto_relatorio"],
+        "Valor calculado atividades": detalhes_valor["valor_calculado_atividades"],
+        "Fonte valor total": detalhes_valor["fonte"],
+        "Plantoes": somar_coluna_segura(dados, "Plantoes"),
+        "Consultas faturamento": consultas_faturamento,
+        "Horas": somar_coluna_segura(dados, "Horas"),
+        "Meses": somar_coluna_segura(dados, "Meses"),
+        "Pacotes": somar_coluna_segura(dados, "Pacotes"),
+        "Dias": somar_coluna_segura(dados, "Dias"),
+        "Profissionais": profissionais,
+    }
+
+
+def localizar_bloco_mes_planilha(arquivo_bytes, competencia):
+    """Localiza o bloco do mês e as linhas de entes/municípios na planilha anual."""
+    mes, ano = [int(x) for x in competencia.split("/")]
+    nome_mes = mes_nome_portugues(mes)
+
+    workbook = load_workbook(io.BytesIO(arquivo_bytes), data_only=False)
+
+    nome_aba = str(ano) if str(ano) in workbook.sheetnames else workbook.sheetnames[0]
+    ws = workbook[nome_aba]
+
+    linha_mes = None
+    for linha in range(1, ws.max_row + 1):
+        if normalizar_texto(ws.cell(linha, 2).value) == normalizar_texto(nome_mes):
+            linha_mes = linha
+            break
+
+    if linha_mes is None:
+        raise ValueError(f"Não encontrei o mês {nome_mes} na planilha de faturamento.")
+
+    linha_cabecalho = None
+    for linha in range(linha_mes + 1, min(linha_mes + 10, ws.max_row) + 1):
+        textos = [normalizar_texto(ws.cell(linha, coluna).value) for coluna in range(2, 18)]
+        if any("valor total" == t for t in textos) and any("pl realizados" in t for t in textos):
+            linha_cabecalho = linha
+            break
+
+    if linha_cabecalho is None:
+        # Na planilha enviada, o cabeçalho fica duas linhas após o nome do mês.
+        linha_cabecalho = linha_mes + 2
+
+    linha_inicio = linha_cabecalho + 1
+    linha_subtotal = None
+    linha_total = None
+    entidades = []
+
+    for linha in range(linha_inicio, ws.max_row + 1):
+        nome = ws.cell(linha, 2).value
+        nome_n = normalizar_texto(nome)
+
+        if nome_n.startswith("sub total"):
+            linha_subtotal = linha
+            continue
+
+        if nome_n.startswith("total geral"):
+            linha_total = linha
+            break
+
+        # Se começou outro mês antes de encontrar o total, encerra o bloco.
+        if nome_n in {normalizar_texto(mes_nome_portugues(i)) for i in range(1, 13)}:
+            break
+
+        if nome_n:
+            entidades.append((linha, str(nome).strip()))
+
+    if linha_subtotal is None:
+        raise ValueError("Não encontrei a linha SUB TOTAL do mês selecionado.")
+
+    return {
+        "workbook": workbook,
+        "sheet_name": nome_aba,
+        "linha_mes": linha_mes,
+        "linha_cabecalho": linha_cabecalho,
+        "linha_inicio": linha_inicio,
+        "linha_subtotal": linha_subtotal,
+        "linha_total": linha_total,
+        "entidades": entidades,
+    }
+
+
+def sugerir_entidade_faturamento(entidades, municipio):
+    if not entidades:
+        return None
+
+    alvo = normalizar_texto(municipio)
+
+    # Correspondência exata primeiro.
+    for _, nome in entidades:
+        if normalizar_texto(nome) == alvo:
+            return nome
+
+    # FHEMIG normalmente é lançado na linha FHEMIG - BH.
+    if "fhemig" in alvo:
+        for _, nome in entidades:
+            if normalizar_texto(nome) == "fhemig bh":
+                return nome
+
+    # Correspondência parcial.
+    for _, nome in entidades:
+        nome_n = normalizar_texto(nome)
+        if alvo and (alvo in nome_n or nome_n in alvo):
+            return nome
+
+    return entidades[0][1]
+
+
+def ler_linha_atual_faturamento(arquivo_bytes, competencia, entidade):
+    bloco = localizar_bloco_mes_planilha(arquivo_bytes, competencia)
+    ws = bloco["workbook"][bloco["sheet_name"]]
+
+    linha_alvo = None
+    for linha, nome in bloco["entidades"]:
+        if normalizar_texto(nome) == normalizar_texto(entidade):
+            linha_alvo = linha
+            break
+
+    if linha_alvo is None:
+        raise ValueError("Não encontrei a linha selecionada na planilha de faturamento.")
+
+    return {
+        "linha": linha_alvo,
+        "Valor total atual": ws.cell(linha_alvo, 3).value,
+        "Plantões atuais": ws.cell(linha_alvo, 11).value,
+        "Consultas atuais": ws.cell(linha_alvo, 12).value,
+        "Horas atuais": ws.cell(linha_alvo, 13).value,
+        "Meses atuais": ws.cell(linha_alvo, 14).value,
+        "Pacotes atuais": ws.cell(linha_alvo, 15).value,
+        "Dias atuais": ws.cell(linha_alvo, 16).value,
+        "Profissionais atuais": ws.cell(linha_alvo, 17).value,
+    }
+
+
+def gerar_planilha_faturamento(arquivo_bytes, competencia, entidade, resumo, aplicar_calculos=True):
+    bloco = localizar_bloco_mes_planilha(arquivo_bytes, competencia)
+    workbook = bloco["workbook"]
+    ws = workbook[bloco["sheet_name"]]
+
+    linha_alvo = None
+    for linha, nome in bloco["entidades"]:
+        if normalizar_texto(nome) == normalizar_texto(entidade):
+            linha_alvo = linha
+            break
+
+    if linha_alvo is None:
+        raise ValueError("Não encontrei a linha selecionada na planilha de faturamento.")
+
+    # C = Valor total
+    ws.cell(linha_alvo, 3).value = float(resumo["Valor total"])
+
+    # D a J seguem o padrão financeiro observado na planilha atual.
+    # O usuário pode desmarcar essa opção e manter somente produção + valor total.
+    if aplicar_calculos:
+        ws.cell(linha_alvo, 4).value = f"=C{linha_alvo}-(C{linha_alvo}*1.5%)"
+        ws.cell(linha_alvo, 5).value = f"=C{linha_alvo}-(C{linha_alvo}*0.99)"
+        ws.cell(linha_alvo, 6).value = f"=C{linha_alvo}-(C{linha_alvo}*3.5%)"
+        ws.cell(linha_alvo, 7).value = f"=F{linha_alvo}*3.5/100"
+        ws.cell(linha_alvo, 8).value = f"=(F{linha_alvo})*1.5/100"
+        ws.cell(linha_alvo, 9).value = f"=F{linha_alvo}-G{linha_alvo}-H{linha_alvo}"
+        ws.cell(linha_alvo, 10).value = f"=G{linha_alvo}+H{linha_alvo}"
+
+    # K a Q = produção
+    ws.cell(linha_alvo, 11).value = float(resumo["Plantoes"])
+    ws.cell(linha_alvo, 12).value = float(resumo["Consultas faturamento"])
+    ws.cell(linha_alvo, 13).value = float(resumo["Horas"])
+    ws.cell(linha_alvo, 14).value = float(resumo["Meses"])
+    ws.cell(linha_alvo, 15).value = float(resumo["Pacotes"])
+    ws.cell(linha_alvo, 16).value = float(resumo["Dias"])
+    ws.cell(linha_alvo, 17).value = int(resumo["Profissionais"])
+
+    # Atualiza SUB TOTAL e TOTAL GERAL do mês.
+    fim_dados = bloco["linha_subtotal"] - 1
+    subtotal = bloco["linha_subtotal"]
+    total_geral = bloco["linha_total"]
+
+    for coluna in range(3, 18):
+        letra = get_column_letter(coluna)
+        ws.cell(subtotal, coluna).value = f"=SUM({letra}{bloco['linha_inicio']}:{letra}{fim_dados})"
+
+        if total_geral is not None:
+            ws.cell(total_geral, coluna).value = f"={letra}{subtotal}"
+
+    # Solicita recálculo quando o arquivo for aberto no Excel.
+    try:
+        workbook.calculation.fullCalcOnLoad = True
+        workbook.calculation.forceFullCalc = True
+        workbook.calculation.calcMode = "auto"
+    except Exception:
+        pass
+
+    saida = io.BytesIO()
+    workbook.save(saida)
+    saida.seek(0)
+    return saida.getvalue(), linha_alvo
+
+
+
+# ============================================================
+# AUDITORIA INDEPENDENTE DE NOMES E CRM
+# ============================================================
+@st.cache_data(show_spinner=False)
+def carregar_base_medicos(caminho="base_medicos.csv"):
+    from pathlib import Path
+    caminho = Path(__file__).resolve().parent / caminho
+    base = pd.read_csv(caminho, sep=";", dtype=str, encoding="utf-8-sig").fillna("")
+    base["nome_chave"] = base["Profissional"].map(normalizar_texto)
+    base["crm_chave"] = base["CRM"].map(chave_crm)
+    return base
+
+
+def auditar_medicos(dados, base):
+    from collections import defaultdict
+    por_crm, por_nome = defaultdict(list), defaultdict(list)
+    for r in base.to_dict("records"):
+        if r["crm_chave"]:
+            por_crm[r["crm_chave"]].append(r)
+        if r["nome_chave"]:
+            por_nome[r["nome_chave"]].append(r)
+    resultados = []
+    for r in dados.to_dict("records"):
+        nome = str(r.get("Profissional", "") or "").strip()
+        crm = limpar_crm(r.get("CRM", ""))
+        n, c = normalizar_texto(nome), chave_crm(crm)
+        candidatos = por_crm.get(c, []) if c else []
+        nomes = {x["nome_chave"] for x in candidatos}
+        if not c:
+            status = "CRM ausente"
+            sugestao = ""
+        elif candidatos and n in nomes:
+            status = "Coincidente na base"
+            sugestao = nome
+        elif candidatos:
+            status = "Nome divergente para CRM"
+            sugestao = max(candidatos, key=lambda x: SequenceMatcher(None,n,x["nome_chave"]).ratio())["Profissional"]
+        elif n in por_nome:
+            status = "CRM divergente para nome"
+            sugestao = ", ".join(sorted({str(x["CRM"]) for x in por_nome[n]}))
+        else:
+            status = "Não localizado na base"
+            sugestao = ""
+        resultados.append({
+            "Situação": status, "Nome no relatório": nome, "CRM no relatório": crm,
+            "Referência / sugestão": sugestao,
+            "Arquivo": r.get("Arquivo", ""), "Aba": r.get("Aba", ""),
+            "Linha do Excel": r.get("Linha do Excel", ""),
+        })
+    return pd.DataFrame(resultados)
+
+
+# ============================================================
+# INTERFACE 2027 — SEPARADA DA INTEGRAÇÃO LEGADA
+# ============================================================
+import json
+from pathlib import Path
+from datetime import datetime
+
+METRICAS = {"valor_total":"Valor total", "plantoes":"Plantoes",
+            "consultas":"Consultas faturamento", "horas":"Horas",
+            "quant_mes":"Meses", "pacotes":"Pacotes", "quant_dia":"Dias"}
+MUNICIPIOS = json.loads(Path(__file__).with_name("municipios_2027.json").read_text(encoding="utf-8"))
+
+def chamada_2027(acao, **kwargs):
+    try:
+        config = st.secrets["apps_script_2027"]
+        url, chave = str(config["url"]), str(config["chave"])
+    except Exception:
+        raise RuntimeError("Conexão 2027 não configurada. Consulte o guia de instalação.")
+    if not url.startswith("https://script.google.com/"):
+        raise RuntimeError("Use a URL HTTPS do novo Apps Script.")
+    resposta = requests.post(url, json={"chave": chave, "acao": acao,
+        "responsavel": usuario_logado_nome(), "perfil": usuario_logado_perfil(), **kwargs}, timeout=60)
+    resposta.raise_for_status()
+    retorno = resposta.json()
+    if not retorno.get("sucesso"):
+        raise RuntimeError(retorno.get("mensagem", "Operação recusada."))
+    return retorno
+
+def preparar_lancamento(item, parte):
+    resumo = resumo_faturamento(item["dados"], item["atividades"])
+    medicos = montar_historico_medicos(item["dados"], item["atividades"])
+    if not medicos:
+        raise ValueError("Nenhum médico com produção válida.")
+    for m in medicos:
+        if not crm_valido(m["crm"]):
+            raise ValueError("Existe CRM ausente ou inválido. Corrija o relatório antes de registrar, para garantir a contagem única.")
+        m["crm_id"] = chave_profissional(m["profissional"], m["crm"])
+    return {"arquivo":item["arquivo"], "hash":item["hash"],
+            "municipio":item["municipio"], "competencia":item["competencia"],
+            "parte":parte.strip(), "medicos":medicos,
+            **{k:float(resumo[v]) for k,v in METRICAS.items()}}
+
+def parte_sugerida(nome):
+    m = re.search(r'\bparte\s*(\d+)(.*)',Path(nome).stem,flags=re.I)
+    if m:
+        return f"Parte {int(m.group(1)):02d}{m.group(2)}".strip()
+    return ""
+
+def recarregar_historico():
+    return chamada_2027("historico")["historico"]
+
+def filtrar_historico(registros, municipio, competencia):
+    return [r for r in registros if r["municipio"]==municipio and r["competencia"]==competencia]
+
+def render_historico():
+    st.title("Histórico de faturamento")
+    try:
+        registros = recarregar_historico()
+    except Exception as e:
+        st.warning(str(e)); return
+    if not registros:
+        st.info("Nenhum relatório ativo registrado em 2027."); return
+    municipios = ["Todos"] + sorted({r["municipio"] for r in registros})
+    competencias = ["Todas"] + sorted({r["competencia"] for r in registros})
+    x,y=st.columns(2)
+    mun=x.selectbox("Município", municipios)
+    comp=y.selectbox("Competência", competencias)
+    filtrados=[r for r in registros if (mun=="Todos" or r["municipio"]==mun) and (comp=="Todas" or r["competencia"]==comp)]
+    st.metric("Valor dos relatórios ativos (filtro)",formatar_moeda(sum(r["valor_total"] for r in filtrados)))
+    if not filtrados: st.info("Nenhum relatório corresponde ao filtro."); return
+    colunas={"competencia":"Competência","municipio":"Município","parte":"Parte / unidade","arquivo":"Arquivo","valor_total":"Valor total","responsavel":"Responsável","data":"Data"}
+    df=pd.DataFrame(filtrados)
+    st.dataframe(df[list(colunas)].rename(columns=colunas),hide_index=True,use_container_width=True)
+    st.download_button("Exportar histórico",df[list(colunas)].rename(columns=colunas).to_csv(index=False,sep=";").encode("utf-8-sig"),"historico_2027.csv")
+    if usuario_logado_perfil()=="Administrador":
+        st.subheader("Excluir um relatório")
+        selecao=st.selectbox("Relatório ativo", filtrados, format_func=lambda r:f'{r["municipio"]} | {r["competencia"]} | {r["parte"]} | {formatar_moeda(r["valor_total"])}')
+        st.warning("A exclusão remove seus registros ativos no Google Sheets e recalcula apenas o município e a competência escolhidos.")
+        motivo=st.text_area("Motivo da exclusão",key="motivo_exclusao")
+        pronto=st.checkbox("Confirmo a exclusão deste relatório",key=f'excluir_{selecao["id"]}')
+        if st.button("Excluir e recalcular",disabled=not (motivo.strip() and pronto)):
+            try:
+                chamada_2027("excluir", id=selecao["id"], motivo=motivo)
+                st.session_state["aviso_2027"]="Relatório excluído; totais recalculados."
+                st.rerun()
+            except Exception as e: st.error(str(e))
+    with st.expander("Pesquisar médicos nos lançamentos ativos"):
+        busca=st.text_input("Nome ou CRM")
+        if busca.strip() and st.button("Pesquisar"):
+            try:
+                dados=chamada_2027("pesquisar",busca=busca)["medicos"]
+                st.dataframe(pd.DataFrame(dados),hide_index=True,use_container_width=True)
+            except Exception as e: st.error(str(e))
+
+def render_validacao():
+    st.title("Validar e faturar relatórios")
+    x,y=st.columns(2)
+    municipio=x.selectbox("Município / ente",MUNICIPIOS,index=None,placeholder="Selecione a linha de destino")
+    mes=y.selectbox("Competência", [f"{m:02d}/2027" for m in range(1,13)])
+    arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True)
+    configs=[]
+    for idx,a in enumerate(arquivos or []):
+        b=a.getvalue()
+        h=hashlib.sha256(b).hexdigest()
+        try:
+            abas=listar_abas_planilha_cache(b,a.name)
+            with st.expander(a.name):
+                parte=st.text_input("Identificação da parte / unidade (única no mês)",value=parte_sugerida(a.name),key=f"parte_{idx}_{h}")
+                escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
+            configs.append((a.name,b,h,parte,escolhidas))
+        except Exception as e: st.error(f"{a.name}: {e}")
+    if st.button("Analisar relatórios",type="primary",disabled=not arquivos):
+        st.session_state.pop("analises_2027",None)
+        if not municipio or len(configs)!=len(arquivos) or any(not c[3].strip() or not c[4] for c in configs):
+            st.error("Confirme município, parte e abas de todos os arquivos.")
+        elif len({c[2] for c in configs})!=len(configs):
+            st.error("O mesmo arquivo foi selecionado mais de uma vez.")
+        else:
+            resultados=[]
+            for nome,b,h,parte,abas in configs:
+                try:
+                    dados,atividades,diagnostico=processar_relatorio_cache(b,nome,tuple(abas),PARSER_VERSION)
+                    if dados.empty: raise ValueError("Nenhum lançamento encontrado.")
+                    item=dict(arquivo=nome,hash=h,municipio=municipio,competencia=mes,dados=dados,atividades=atividades,diagnostico=diagnostico,parte=parte,abas=tuple(abas))
+                    resultados.append(item)
+                except Exception as e: st.error(f"{nome}: {e}")
+            if len(resultados)==len(configs): st.session_state["analises_2027"]=resultados
+    analises=st.session_state.get("analises_2027",[])
+    if not analises: return
+    assinatura=lambda cs: [(c[2],c[3],tuple(c[4])) for c in cs]
+    if municipio!=analises[0]["municipio"] or mes!=analises[0]["competencia"] or [c[2] for c in configs]!=[a["hash"] for a in analises] or any(c[3]!=a["parte"] or tuple(c[4])!=a["abas"] for c,a in zip(configs,analises)):
+        st.warning("Os dados de entrada mudaram. Analise novamente."); return
+    try: base=carregar_base_medicos()
+    except Exception as e: st.error(f"Base médica indisponível: {e}"); return
+    st.subheader("Conferência e valores por relatório")
+    payloads=[]; revisados=[]
+    for a in analises:
+        with st.container(border=True):
+            resumo=resumo_faturamento(a["dados"],a["atividades"])
+            st.markdown(f'**{a["parte"]} — {a["arquivo"]}**')
+            cols=st.columns(3)
+            cols[0].metric("Valor bruto",formatar_moeda(resumo["Valor total"]))
+            cols[1].metric("Médicos no relatório",resumo["Profissionais"])
+            cols[2].metric("Plantões",formatar_numero(resumo["Plantoes"],2))
+            audit=auditar_medicos(a["dados"],base)
+            problemas=audit[audit["Situação"]!="Coincidente na base"]
+            divergencia=abs(resumo["Valor bruto relatório"]-resumo["Valor calculado atividades"])>0.01 and resumo["Valor bruto relatório"]>0 and resumo["Valor calculado atividades"]>0
+            if not problemas.empty:
+                st.warning(f"{len(problemas)} linhas com divergência cadastral.")
+                with st.expander("Ver divergências e sugestões",expanded=True): st.dataframe(problemas,hide_index=True,use_container_width=True)
+            else: st.success("Cadastros encontrados na base interna.")
+            if divergencia: st.warning(f'Valor informado {formatar_moeda(resumo["Valor bruto relatório"])} × cálculo de atividades {formatar_moeda(resumo["Valor calculado atividades"])}. Revise antes de lançar.')
+            with st.expander("Produção, atividades e diagnóstico"): mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
+            try:
+                p=preparar_lancamento(a,a["parte"])
+                payloads.append(p)
+                revisados.append(st.checkbox("Conferi este relatório e suas divergências",key="rev_"+a["hash"]))
+            except Exception as e: st.error(str(e))
+    if usuario_logado_perfil() not in ("Administrador","Lançador"):
+        st.info("Seu perfil pode validar, mas não registrar relatórios."); return
+    if len(payloads)!=len(analises) or not all(revisados):
+        st.info("Confirme a conferência de cada relatório para habilitar o envio."); return
+    st.subheader("Registrar no Google Sheets 2027")
+    if st.button("Conferir destino e duplicidades"):
+        try:
+            ret=chamada_2027("previsualizar",relatorios=payloads)
+            st.session_state["previa_2027"]={"assinatura":str([(p["hash"],p["parte"],p["municipio"],p["competencia"]) for p in payloads]),"ret":ret}
+        except Exception as e: st.error(str(e))
+    previa=st.session_state.get("previa_2027",{})
+    if previa.get("assinatura")!=str([(p["hash"],p["parte"],p["municipio"],p["competencia"]) for p in payloads]): return
+    ret=previa["ret"]; st.write(f'Planilha: {ret["aba"]}, linha {ret["linha"]} | {municipio} | {mes}')
+    st.write("Valor atual:",formatar_moeda(ret["valor_atual"]))
+    conflitos=ret.get("conflitos",[])
+    substituir=[]
+    if conflitos:
+        st.warning("Existem relatórios ativos com a mesma parte ou arquivo.")
+        st.dataframe(pd.DataFrame(conflitos),hide_index=True)
+        if usuario_logado_perfil()!="Administrador" or not ret.get("pode_substituir"):
+            st.error("Duplicidade bloqueada. A substituição exige administrador e correspondência única de parte."); return
+        if st.checkbox("Substituir as partes conflitantes, preservando auditoria"):
+            substituir=[c["id"] for c in conflitos]
+        else: return
+    motivo=st.text_input("Motivo da substituição",key="motivo_substituicao") if substituir else ""
+    if st.button("Confirmar lançamento",type="primary",disabled=bool(substituir and not motivo.strip())):
+        try:
+            chamada_2027("lancar",relatorios=payloads,substituir=substituir,motivo=motivo)
+            st.session_state.pop("analises_2027",None); st.session_state.pop("previa_2027",None)
+            st.session_state["aviso_2027"]="Lançamento registrado no Google Sheets 2027."
+            st.rerun()
+        except Exception as e: st.error(str(e))
+
+exigir_login()
+st.sidebar.title("Faturamento 2027")
+st.sidebar.caption(f'{usuario_logado_nome()} · {usuario_logado_perfil()}')
+if st.sidebar.button("Sair"): fazer_logout()
+menu=st.sidebar.radio("Menu",["Painel inicial","Validar relatórios","Histórico","Base cadastral"])
+if aviso:=st.session_state.pop("aviso_2027",None): st.success(aviso)
+if menu=="Painel inicial":
+    st.title("Faturamento de serviços médicos 2027")
+    st.caption("SERMEP — versão de testes")
+    try:
+        r=recarregar_historico()
+        x,y=st.columns(2)
+        x.metric("Relatórios ativos",len(r)); y.metric("Valor total registrado",formatar_moeda(sum(i["valor_total"] for i in r)))
+        if r: st.dataframe(pd.DataFrame(r)[["competencia","municipio","parte","valor_total"]],hide_index=True,use_container_width=True)
+    except Exception as e: st.warning(str(e))
+    st.info("Use Validar relatórios para analisar, conferir e registrar em uma única tela.")
+elif menu=="Validar relatórios": render_validacao()
+elif menu=="Histórico": render_historico()
+else:
+    st.title("Base cadastral")
+    st.caption("Base interna de referência. Não é consulta oficial ao CRM.")
+    try:
+        b=carregar_base_medicos()
+        st.metric("Registros",len(b))
+        q=st.text_input("Buscar nome ou CRM")
+        if q.strip():
+            resp=b[b["nome_chave"].str.contains(normalizar_texto(q),regex=False)|b["CRM"].str.contains(q,regex=False)]
+            st.dataframe(resp.drop(columns=["nome_chave","crm_chave"]),hide_index=True,use_container_width=True)
+    except Exception as e: st.error(str(e))
