@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.0-2027"
+VERSAO = "5.1-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2404,7 +2404,7 @@ def render_historico():
 # ============================================================
 COLUNAS_INCONSISTENCIAS = [
     "Gravidade", "Tipo", "Arquivo", "Parte", "Aba", "Linha do Excel",
-    "Profissional", "CRM", "Detalhe", "Ação recomendada"
+    "Profissional", "CRM", "Tipo de serviço", "Serviço", "Detalhe", "Ação recomendada"
 ]
 CAMPOS_PRODUCAO = ["Plantoes","Consultas","Procedimentos","Exames","Interconsultas","Pacotes","Horas","Meses","Dias"]
 
@@ -2433,6 +2433,8 @@ def conferir_inconsistencias(item, base):
             "Aba": linha.get("Aba", ""), "Linha do Excel": linha.get("Linha do Excel", ""),
             "Profissional": linha.get("Nome no relatório", linha.get("Profissional","")),
             "CRM": linha.get("CRM no relatório", linha.get("CRM","")),
+            "Tipo de serviço": categoria_servico(linha.get("Tipo","")) if linha.get("Servico") or linha.get("Tipo") in CAMPOS_PRODUCAO else "Geral / cadastro",
+            "Serviço": linha.get("Servico",""),
             "Detalhe": detalhe, "Ação recomendada": acao
         })
 
@@ -2560,31 +2562,57 @@ def csv_inconsistencias(df):
     return seguro.to_csv(index=False,sep=";").encode("utf-8-sig")
 
 
+def categoria_servico(tipo):
+    chave=normalizar_texto(tipo)
+    return {"plantoes":"Plantões","consultas":"Consultas","procedimentos":"Procedimentos",
+            "exames":"Exames","interconsultas":"Interconsultas","pacotes":"Pacotes",
+            "horas":"Horas","meses":"Meses","dias":"Dias"}.get(chave,str(tipo or "").strip() or "Não classificado")
+
+def observacao_curta(r):
+    if r.get("Observação curta"):
+        return r["Observação curta"]
+    detalhe=str(r.get("Detalhe") or "")
+    if len(detalhe)>170:
+        return detalhe[:167].rstrip()+"…"
+    return detalhe
+
+def filtro_ocorrencias(ocorrencias,gravidade="Todas",tipo="Todas",categoria="Todos"):
+    return [r for r in ocorrencias
+            if (gravidade=="Todas" or r["Gravidade"]==gravidade)
+            and (tipo=="Todas" or r["Tipo"]==tipo)
+            and (categoria=="Todos" or (r.get("Tipo de serviço") or "Geral / cadastro")==categoria)]
+
 def mostrar_central(resultados):
     ocorrencias = [r for item in resultados for r in item["ocorrencias"]]
     criticos = sum(r["Gravidade"]=="Crítico" for r in ocorrencias)
     alertas = sum(r["Gravidade"]=="Atenção" for r in ocorrencias)
     corretos = sum(item["corretos"] for item in resultados)
     st.subheader("Central de inconsistências")
-    st.caption("Conferência cadastral, matemática e comparação assistida com as tabelas oficiais.")
     c1,c2,c3=st.columns(3)
-    c1.metric("Linhas cadastrais coincidentes",corretos)
-    c2.metric("Alertas de atenção",alertas)
+    c1.metric("Cadastros coincidentes",corretos)
+    c2.metric("Alertas",alertas)
     c3.metric("Erros críticos",criticos)
     if criticos:
-        st.error(f"Lote bloqueado: {criticos} ocorrência(s) crítica(s). Corrija os relatórios e analise novamente.")
+        st.error(f"Lote bloqueado: {criticos} erro(s) crítico(s). Corrija antes de lançar.")
     elif alertas:
-        st.warning("Há alertas que exigem conferência manual antes do lançamento.")
+        st.warning("Revise os alertas antes de lançar.")
     else:
-        st.success("Nenhuma inconsistência foi identificada nas verificações realizadas.")
+        st.success("Nenhuma inconsistência identificada nas verificações realizadas.")
     if ocorrencias:
+        ocorrencias=sorted(ocorrencias,key=lambda r: 0 if r["Gravidade"]=="Crítico" else 1)
+        g,t,c=st.columns([1,1.6,1.3])
+        grav=g.selectbox("Gravidade",["Todas","Crítico","Atenção"],key="central_grav")
+        tipo=t.selectbox("Ocorrência",["Todas"]+sorted({r["Tipo"] for r in ocorrencias}),key="central_tipo")
+        categoria=c.selectbox("Tipo de serviço",["Todos"]+sorted({r.get("Tipo de serviço") or "Geral / cadastro" for r in ocorrencias}),key="central_categoria")
+        resultado=filtro_ocorrencias(ocorrencias,grav,tipo,categoria)
+        st.caption(f"Exibindo {len(resultado)} de {len(ocorrencias)} ocorrências. Os filtros não alteram a validação.")
+        if resultado:
+            visivel=pd.DataFrame([{"Gravidade":r["Gravidade"],"Ocorrência":r["Tipo"],"Parte":r.get("Parte",""),"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),"Serviço":r.get("Serviço",""),"Observação":observacao_curta(r),"Linha":r.get("Linha do Excel","")} for r in resultado])
+            st.dataframe(visivel,hide_index=True,use_container_width=True,height=min(420,38+35*len(visivel)),column_config={"Observação":st.column_config.TextColumn(width="large"),"Serviço":st.column_config.TextColumn(width="medium")})
+        else:
+            st.info("Nenhuma ocorrência corresponde aos filtros.")
         df=pd.DataFrame(ocorrencias,columns=COLUNAS_INCONSISTENCIAS)
-        ordem={"Crítico":0,"Atenção":1}
-        df=df.assign(_ordem=df["Gravidade"].map(ordem)).sort_values("_ordem",kind="stable").drop(columns="_ordem")
-        filtro=st.radio("Exibir ocorrências",["Todas","Crítico","Atenção"],horizontal=True)
-        visivel=df if filtro=="Todas" else df[df["Gravidade"]==filtro]
-        st.dataframe(visivel,hide_index=True,use_container_width=True)
-        st.download_button("Exportar inconsistências (CSV)",csv_inconsistencias(df),
+        st.download_button("Exportar relatório completo de inconsistências",csv_inconsistencias(df),
                            "inconsistencias_faturamento.csv","text/csv")
     return criticos,alertas
 
@@ -2951,6 +2979,36 @@ def candidatos_servico_oficial(registros,s,u):
             candidatos.append(x)
     return candidatos
 
+def chave_atividade_preco(r):
+    return (str(r.get("Codigo","")),str(r.get("Servico","")),str(r.get("Unidade de medida","")),moeda_decimal(r.get("Valor unitario")))
+
+def resultado_preco_curto(situacao,unidades_inferidas):
+    if situacao.startswith("Valor coincidente"):
+        return ("Conferir unidade","Confirmar duração: "+", ".join(sorted(unidades_inferidas))) if unidades_inferidas else ("Coincidente","")
+    if situacao.startswith("Valor diferente"):
+        return "Divergente","Valor não coincide com as referências."
+    if situacao.startswith("Reajuste") or situacao.startswith("Alteração de valor"):
+        return "Reajuste","Conferir vigência e quantitativos."
+    if "não localizado nas versões" in situacao:
+        return "Não localizado","Conferir descrição e unidade."
+    if "incompleta" in situacao or "indisponível" in situacao:
+        return "Incompleto","Publicação ou leitura pendente."
+    if "parte das publicações" in situacao:
+        return "Conferir","Serviço presente em parte das versões."
+    if "Código" in situacao:
+        return "Conferir","Código diferente da referência."
+    if "mais de um" in situacao:
+        return "Conferir","Mais de uma referência compatível."
+    if "valor unitário não identificado" in situacao:
+        return "Conferir","Valor unitário não identificado."
+    return "Conferir","Conferir descrição, tipo e unidade."
+
+def resumo_precos_oficiais(por_versao):
+    valores=sorted(set().union(*por_versao)) if por_versao else []
+    if not valores: return "—"
+    if len(valores)<=3: return " / ".join(formatar_preco_oficial(x) for x in valores)
+    return f"{formatar_preco_oficial(valores[0])} a {formatar_preco_oficial(valores[-1])} ({len(valores)} valores)"
+
 def conferir_precos_publicados(item,versoes):
     # Não usa preço para identificar o serviço, não identifica códigos por inferência.
     ocorrencias=[]; resultados=[]; vistos=set()
@@ -2963,7 +3021,7 @@ def conferir_precos_publicados(item,versoes):
     for r in item["atividades"].to_dict("records"):
         s=str(r.get("Servico","")); u=str(r.get("Unidade de medida","")); valor=moeda_decimal(r.get("Valor unitario"))
         codigo=str(r.get("Codigo",""))
-        k=(codigo,s,u,valor)
+        k=chave_atividade_preco(r)
         if k in vistos: continue
         vistos.add(k)
         por_versao=[]; identidades_versao=[]; referencias=[]; ambiguo=False; unidades_inferidas=set(); codigos_divergentes=False
@@ -3014,15 +3072,18 @@ def conferir_precos_publicados(item,versoes):
         if unidades_inferidas:
             notas.append("Relatório informa "+u+" sem duração; unidade(s) oficial(is): "+", ".join(sorted(unidades_inferidas))+". Confirme a duração efetivamente realizada.")
         observacao=" ".join(notas)
-        linha={"Código do relatório":codigo,"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao}
+        resultado,nota_curta=resultado_preco_curto(situacao,unidades_inferidas)
+        linha={"Código do relatório":codigo,"Serviço no relatório":s,"Unidade":u,"Valor informado":formatar_moeda(valor),"Situação":situacao,
+               "_chave_preco":k,"Resultado":resultado,"Observação curta":nota_curta,"Valor oficial":resumo_precos_oficiais(por_versao),"_publicacoes":[]}
         for i,(v,p,ref) in enumerate(zip(versoes,por_versao,referencias)):
             linha[rotulo_publicacao(i,v)]="Leitura indisponível" if falhas[i] else (" / ".join(formatar_preco_oficial(x) for x in sorted(p)) if p else "Não localizado")
             linha[f'Referência {i+1}']=ref or "—"
+            linha["_publicacoes"].append({"Competência":v.get("competencia_publicacao",""),"Data":v["data"],"Valor":linha[rotulo_publicacao(i,v)],"Referência":ref or "—","PDF":v.get("pdf","")})
         linha["Observação"]=observacao
         resultados.append(linha)
         if not situacao.startswith("Valor coincidente") or unidades_inferidas:
             tipo="Unidade do plantão a confirmar" if situacao.startswith("Valor coincidente") else "Tabela oficial"
-            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else ("Confira os quantitativos por mês e as versões oficiais antes de registrar. Nenhum valor será corrigido automaticamente." if multi_mes else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática.")})
+            ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],"Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":"","CRM":"","Tipo de serviço":categoria_servico(r.get("Tipo","")),"Serviço":s,"Observação curta":nota_curta or situacao,"Detalhe":f"{s} | {u} | {formatar_moeda(valor)} — {situacao}"+(" | "+observacao if observacao else ""),"Ação recomendada":"Confirme a duração do plantão." if tipo=="Unidade do plantão a confirmar" else ("Confira os quantitativos por mês e as versões oficiais antes de registrar. Nenhum valor será corrigido automaticamente." if multi_mes else "Confirme descrição, tipo, unidade e versão aplicável. Não autoriza alteração automática.")})
     return resultados,ocorrencias
 
 
@@ -3064,6 +3125,79 @@ def normalizar_competencia_manual(valor):
     if not achado or not 1 <= int(achado[1]) <= 12 or not 1 <= int(achado[2]) <= 9999:
         return ""
     return f"{int(achado[1]):02d}/{achado[2]}"
+
+def busca_profissional_corresponde(r,busca):
+    q=normalizar_texto(busca)
+    if not q: return True
+    nome=normalizar_texto(r.get("Profissional",""))
+    crm=normalizar_texto(r.get("CRM",""))
+    # Busca parcial, sem necessidade de acentos, pontuação ou UF do CRM.
+    digitos=chave_crm(busca)
+    return q in nome or q in crm or (bool(digitos) and digitos in chave_crm(r.get("CRM","")))
+
+def filtrar_comparacao(atividades,precos,busca="",categoria="Todos",servico="Todos",resultado="Todos"):
+    """Apenas restringe a visualização dos resultados já calculados."""
+    mapa={p["_chave_preco"]:p for p in precos}
+    grupos={}
+    linhas=[]
+    for r in atividades.to_dict("records"):
+        c=categoria_servico(r.get("Tipo",""))
+        s=str(r.get("Servico",""))
+        p=mapa.get(chave_atividade_preco(r))
+        if p is None: continue
+        if categoria!="Todos" and c!=categoria: continue
+        if servico!="Todos" and s!=servico: continue
+        if resultado!="Todos" and p["Resultado"]!=resultado: continue
+        if not busca_profissional_corresponde(r,busca): continue
+        k=(p["_chave_preco"],c)
+        g=grupos.setdefault(k,{"preco":p,"categoria":c,"quantidade":Decimal("0"),"medicos":set()})
+        q=moeda_decimal(r.get("Quantidade"))
+        g["quantidade"]+=q
+        g["medicos"].add(str(r.get("CRM_ID") or r.get("CRM") or r.get("Profissional","")))
+        linhas.append((r,p,c))
+    return list(grupos.values()),linhas
+
+def quantidade_curta(q):
+    q=Decimal(str(q))
+    return float(q) if q.is_finite() else 0.0
+
+def mostrar_comparacao_compacta(item,precos):
+    atividades=item["atividades"]
+    if atividades is None or atividades.empty:
+        st.info("Nenhuma atividade identificada. Consulte os alertas.")
+        return
+    if not precos:
+        st.warning("Tabela oficial não conferida. Você ainda pode pesquisar os profissionais e os serviços do relatório.")
+        precos=list({chave_atividade_preco(r):{"_chave_preco":chave_atividade_preco(r),"Serviço no relatório":str(r.get("Servico","")),"Valor informado":formatar_moeda(moeda_decimal(r.get("Valor unitario"))),"Valor oficial":"—","Resultado":"Incompleto","Observação curta":"Publicação indisponível.","Situação":"Valor oficial não conferido.","Observação":"","_publicacoes":[]} for r in atividades.to_dict("records")}.values())
+    chave="comparacao_"+item["hash"]
+    tipos=sorted({categoria_servico(x) for x in atividades["Tipo"].tolist()})
+    c1,c2,c3=st.columns([1.6,1,1])
+    busca=c1.text_input("Pesquisar médico ou CRM",placeholder="Nome, parte do nome ou CRM",key=chave+"_busca")
+    categoria=c2.selectbox("Tipo de serviço",["Todos"]+tipos,key=chave+"_tipo")
+    resultado=c3.selectbox("Resultado",["Todos"]+sorted({r["Resultado"] for r in precos}),key=chave+"_resultado")
+    opcoes_servicos=sorted({str(r.get("Servico","")) for r in atividades.to_dict("records") if categoria=="Todos" or categoria_servico(r.get("Tipo",""))==categoria})
+    servico=st.selectbox("Serviço / procedimento",["Todos"]+opcoes_servicos,key=chave+"_servico_"+categoria)
+    grupos,linhas=filtrar_comparacao(atividades,precos,busca,categoria,servico,resultado)
+    st.caption(f"{len(grupos)} serviço(s) / valor(es) e {len(linhas)} lançamento(s) encontrados. A validação considera o relatório inteiro.")
+    if not linhas:
+        st.info("Nenhum lançamento corresponde aos filtros.")
+        return
+    modo=st.radio("Visualização",["Por serviço","Por médico"],horizontal=True,index=1 if busca.strip() else 0,key=chave+"_modo_"+("busca" if busca.strip() else "total"))
+    if modo=="Por serviço":
+        tabela=pd.DataFrame([{"Serviço":g["preco"]["Serviço no relatório"],"Unidade":g["preco"]["_chave_preco"][2],"Tipo":g["categoria"],"Qtd.":quantidade_curta(g["quantidade"]),"Médicos":len(g["medicos"]),"Unit. relatório":g["preco"]["Valor informado"],"Unit. oficial":g["preco"]["Valor oficial"],"Resultado":g["preco"]["Resultado"],"Observação":g["preco"]["Observação curta"]} for g in grupos])
+    else:
+        tabela=pd.DataFrame([{"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),"Serviço":p["Serviço no relatório"],"Unidade":p["_chave_preco"][2],"Qtd.":quantidade_curta(moeda_decimal(r.get("Quantidade"))),"Unit. relatório":p["Valor informado"],"Unit. oficial":p["Valor oficial"],"Resultado":p["Resultado"],"Observação":p["Observação curta"]} for r,p,c in linhas])
+    st.dataframe(tabela,hide_index=True,use_container_width=True,height=min(420,38+35*len(tabela)),column_config={"Serviço":st.column_config.TextColumn(width="medium"),"Observação":st.column_config.TextColumn(width="medium")})
+    # Um único serviço de cada vez: publicações em linhas, não em dezenas de colunas.
+    detalhes={g["preco"]["_chave_preco"]:g["preco"] for g in grupos}
+    if any(p["_publicacoes"] for p in detalhes.values()) and st.checkbox("Ver referências oficiais de um serviço",key=chave+"_detalhar"):
+        opcoes=list(detalhes)
+        escolha=st.selectbox("Escolha o serviço",opcoes,format_func=lambda k:f'{k[1]} · {k[2]} · {formatar_moeda(k[3])}'+(f' · cód. {k[0]}' if k[0] else ""),key=chave+"_ref",index=None,placeholder="Selecione um serviço")
+        if escolha in detalhes:
+            p=detalhes[escolha]
+            st.write(p["Situação"])
+            if p.get("Observação"): st.caption(p["Observação"])
+            st.dataframe(pd.DataFrame(p["_publicacoes"]),hide_index=True,use_container_width=True,height=min(360,38+35*len(p["_publicacoes"])),column_config={"PDF":st.column_config.LinkColumn("PDF oficial"),"Referência":st.column_config.TextColumn(width="large")})
 
 def render_validacao():
     st.title("Validar e faturar relatórios")
@@ -3155,7 +3289,7 @@ def render_validacao():
     try:
         conferencias=[conferir_inconsistencias(a,base) for a in analises]
         versoes=analises[0].get("versoes_oficiais",[])
-        with st.expander("Publicações oficiais e alterações do município",expanded=True):
+        with st.expander("Publicações oficiais e alterações do município",expanded=False):
             mostrar_publicacoes(versoes,municipio,analises[0].get("problemas_tabelas"))
         for a,c in zip(analises,conferencias):
             precos,alertas_precos=conferir_precos_publicados(a,versoes)
@@ -3185,9 +3319,9 @@ def render_validacao():
                 st.warning(f"{alertas_item} alerta(s) de atenção; conferência necessária.")
             else:
                 st.success("Sem inconsistências nas verificações realizadas.")
-            if conf.get("precos_oficiais"):
-                with st.expander("Comparação de valores com publicações oficiais"):
-                    st.dataframe(pd.DataFrame(conf["precos_oficiais"]),hide_index=True,use_container_width=True)
+            if a.get("atividades") is not None and not a["atividades"].empty:
+                with st.expander("Comparação de valores com publicações oficiais",expanded=len(analises)==1):
+                    mostrar_comparacao_compacta(a,conf.get("precos_oficiais",[]))
             with st.expander("Produção, atividades e diagnóstico"):
                 mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
             if criticos or somente_consulta:
