@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.3-2027"
+VERSAO = "4.4-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2239,21 +2239,138 @@ def recarregar_historico():
 def filtrar_historico(registros, municipio, competencia):
     return [r for r in registros if r["municipio"]==municipio and r["competencia"]==competencia]
 
+# ============================================================
+# CONTROLE DE PARTES POR MUNICÍPIO E COMPETÊNCIA
+# ============================================================
+def numero_parte_registrada(identificacao):
+    """Reconhece números de 01 a 30, preservando os complementos no histórico."""
+    texto = normalizar_texto(identificacao)
+    m = re.match(r"^parte\s*0*(\d+)(?:\s|$)", texto)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return n if 1 <= n <= 30 else None
+
+
+def valor_historico_centavos(valor):
+    d=Decimal(str(valor))
+    if not d.is_finite():
+        raise ValueError("Valor financeiro inválido no histórico.")
+    return int((d*100).quantize(Decimal("1"),rounding=ROUND_HALF_UP))
+
+
+def montar_controle_partes(registros, municipio, competencia):
+    """O histórico ativo é a única fonte; não presume que todas as partes são obrigatórias."""
+    selecionados = [
+        r for r in registros
+        if normalizar_texto(r.get("municipio")) == normalizar_texto(municipio)
+        and str(r.get("competencia","")) == competencia
+    ]
+    partes = {n: [] for n in range(1,31)}
+    manuais = {}
+    for r in selecionados:
+        nome = str(r.get("parte","")).strip() or "Sem identificação"
+        item = (nome, valor_historico_centavos(r["valor_total"]))
+        numero = numero_parte_registrada(nome)
+        if numero is not None:
+            partes[numero].append(item)
+        else:
+            manuais.setdefault(normalizar_texto(nome), []).append(item)
+
+    def linha(identificacao, itens):
+        return {
+            "Parte": identificacao,
+            "Situação": "Lançado" if itens else "Sem lançamento",
+            "Relatórios": len(itens),
+            "Identificações registradas": " | ".join(dict.fromkeys(nome for nome,_ in itens)) or "—",
+            "Valor total": sum(v for _,v in itens)/100 if itens else None,
+        }
+    linhas = [linha(f"Parte {n:02d}",itens) for n,itens in partes.items()]
+    extras = [linha(itens[0][0],itens) for itens in manuais.values()]
+    extras.sort(key=lambda r: normalizar_texto(r["Parte"]))
+    return {
+        "partes": linhas,
+        "extras": extras,
+        "partes_lancadas": sum(bool(itens) for itens in partes.values()),
+        "relatorios": len(selecionados),
+        "valor_total": sum(valor_historico_centavos(r["valor_total"]) for r in selecionados)/100,
+    }
+
+
+def mostrar_controle_partes(registros, municipio, competencia):
+    try:
+        controle=montar_controle_partes(registros,municipio,competencia)
+    except (InvalidOperation, ValueError, TypeError, KeyError) as erro:
+        st.error("Não foi possível consolidar os valores do controle de partes. Confira o histórico.")
+        return
+
+    with st.container(border=True):
+        st.subheader("Controle de partes")
+        st.caption(f"{municipio} | {competencia}")
+        c1,c2,c3=st.columns([1,1,1.45])
+        c1.metric("Partes numeradas lançadas",controle["partes_lancadas"])
+        c2.metric("Relatórios ativos",controle["relatorios"])
+        c3.metric("Valor total registrado",formatar_moeda(controle["valor_total"]))
+        st.caption("As partes 01 a 30 são opções de acompanhamento; sem lançamento não significa pendência obrigatória.")
+        filtro=st.radio("Exibir partes",["Todas","Lançadas","Sem lançamento"],
+                        horizontal=True,key="filtro_situacao_partes")
+        linhas=controle["partes"]
+        if filtro=="Lançadas":
+            linhas=[r for r in linhas if r["Situação"]=="Lançado"]
+        elif filtro=="Sem lançamento":
+            linhas=[r for r in linhas if r["Situação"]=="Sem lançamento"]
+        colunas=["Parte","Situação","Relatórios","Identificações registradas","Valor total"]
+
+        def tabela(linhas):
+            df=pd.DataFrame(linhas,columns=colunas)
+            df["Valor total"]=df["Valor total"].map(lambda v: "—" if pd.isna(v) else formatar_moeda(v))
+            df["Situação"]=df["Situação"].map({"Lançado":"● Lançado","Sem lançamento":"○ Sem lançamento"})
+            def cor(s):
+                return "background-color: #E4F4ED; color: #185F45; font-weight: 600;" if s=="● Lançado" else "color: #617483;"
+            if df.empty:
+                st.info("Nenhuma parte corresponde a este filtro.")
+            else:
+                estilo=df.style
+                estilo=estilo.map(cor,subset=["Situação"]) if hasattr(estilo,"map") else estilo.applymap(cor,subset=["Situação"])
+                st.dataframe(estilo,hide_index=True,use_container_width=True,
+                             height=min(610,38+len(df)*36))
+        tabela(linhas)
+        if controle["extras"]:
+            st.markdown("**Outras identificações registradas**")
+            st.caption("Relatórios manuais ou partes fora da numeração padrão.")
+            tabela(controle["extras"])
+        export=pd.DataFrame(controle["partes"]+controle["extras"],columns=colunas)
+        export.insert(0,"Competência",competencia)
+        export.insert(0,"Município / ente",municipio)
+        st.download_button("Exportar controle de partes (CSV)",csv_inconsistencias(export),
+                           "controle_de_partes.csv","text/csv",key="exportar_controle_partes")
+
+
+
 def render_historico():
     st.title("Histórico de faturamento")
     try:
         registros = recarregar_historico()
     except Exception as e:
         st.warning(str(e)); return
-    if not registros:
-        st.info("Nenhum relatório ativo registrado em 2027."); return
-    municipios = ["Todos"] + sorted({r["municipio"] for r in registros})
-    competencias = ["Todas"] + sorted({r["competencia"] for r in registros})
+    # Inclui municípios e meses ainda sem lançamento, para permitir acompanhamento.
+    municipios_unicos={normalizar_texto(n):n for n in MUNICIPIOS}
+    for r in registros:
+        nome=str(r.get("municipio","")).strip()
+        if nome: municipios_unicos.setdefault(normalizar_texto(nome),nome)
+    municipios = ["Todos"] + sorted(municipios_unicos.values(),key=normalizar_texto)
+    competencias = ["Todas"] + [f"{m:02d}/2027" for m in range(1,13)]
     x,y=st.columns(2)
-    mun=x.selectbox("Município", municipios)
-    comp=y.selectbox("Competência", competencias)
-    filtrados=[r for r in registros if (mun=="Todos" or r["municipio"]==mun) and (comp=="Todas" or r["competencia"]==comp)]
-    st.metric("Valor dos relatórios ativos (filtro)",formatar_moeda(sum(r["valor_total"] for r in filtrados)))
+    mun=x.selectbox("Município", municipios,key="municipio_historico")
+    comp=y.selectbox("Competência", competencias,key="competencia_historico")
+    filtrados=[r for r in registros if (mun=="Todos" or normalizar_texto(r["municipio"])==normalizar_texto(mun)) and (comp=="Todas" or r["competencia"]==comp)]
+    if mun!="Todos" and comp!="Todas":
+        mostrar_controle_partes(registros,mun,comp)
+    else:
+        st.info("Selecione um município e uma competência específicos para visualizar o controle de partes 01 a 30.")
+    st.subheader("Relatórios ativos")
+    if mun=="Todos" or comp=="Todas":
+        st.metric("Valor dos relatórios ativos (filtro)",formatar_moeda(sum(r["valor_total"] for r in filtrados)))
     if not filtrados: st.info("Nenhum relatório corresponde ao filtro."); return
     colunas={"competencia":"Competência","municipio":"Município","parte":"Parte / unidade","arquivo":"Arquivo","valor_total":"Valor total","responsavel":"Responsável","data":"Data"}
     df=pd.DataFrame(filtrados)
