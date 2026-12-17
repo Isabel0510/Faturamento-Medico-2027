@@ -15,7 +15,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "4.6-2027"
+VERSAO = "4.6.1-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -2635,6 +2635,17 @@ def ler_pdf_oficial(conteudo):
                 palavras.sort(key=lambda w:w[0])
                 s=' '.join(w[4] for w in palavras)
                 titulo=' '.join(w[4] for w in palavras if 125<=w[0]<480)
+                # O número grande do cabeçalho vem antes do nome do município.
+                # Não é continuação da descrição do último serviço da tabela anterior.
+                # A altura da fonte distingue o cabeçalho de números legítimos no serviço.
+                numero_cabecalho = any(
+                    75 <= w[0] <= 120 and w[3]-w[1] >= 24
+                    and re.fullmatch(r"[0-9]{2,3}", w[4])
+                    for w in palavras
+                )
+                if numero_cabecalho:
+                    fechar()
+                    dentro=False
                 if chave_tabela(titulo) in indice and not 'R$' in s:
                     fechar(); atual=chave_tabela(titulo); dentro=False; continue
                 if "TIPODESERVIÇO" in re.sub(r"\s+","",s).upper() and "MEDIDA" in re.sub(r"\s+","",s).upper():
@@ -2717,7 +2728,7 @@ def descobrir_publicacoes(competencia):
     return versoes
 
 @st.cache_data(ttl=1800,show_spinner=False,max_entries=18)
-def consultar_tabelas_oficiais(competencia):
+def consultar_tabelas_oficiais(competencia, versao_leitor="pdf-2027.2-cabecalhos"):
     publicacoes=descobrir_publicacoes(competencia)
     versoes=[]
     for p in publicacoes:
