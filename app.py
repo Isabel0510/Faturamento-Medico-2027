@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.5-2027"
+VERSAO = "5.6-2027"
 PARSER_VERSION = "3.21-leitura-desconto"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -3679,30 +3679,337 @@ def render_confirmacao_lancamento(payloads,municipio,mes,alertas,comps_servico=(
                 st.error(f"Não foi possível confirmar a resposta do lançamento: {e}. Consulte o histórico antes de tentar novamente, pois o envio pode ter sido concluído.")
 
 
+
+# ============================================================
+# SUGESTÕES DO NOME DO ARQUIVO (SEMPRE EDITÁVEIS)
+# ============================================================
+def sugerir_dados_arquivo(nome,municipios):
+    stem=Path(nome).stem
+    normal=normalizar_texto(stem)
+    achados=[m for m in municipios if re.search(r"(?<!\w)"+re.escape(normalizar_texto(m))+r"(?!\w)",normal)]
+    # Ex.: FHEMIG - Barbacena é mais específico que Barbacena.
+    achados=[m for m in achados if not any(m!=outro and re.search(r"(?<!\w)"+re.escape(normalizar_texto(m))+r"(?!\w)",normalizar_texto(outro)) for outro in achados)]
+    mun=achados[0] if len(achados)==1 else None
+    padrao_data=r"(?<!\d)(\d{1,2})\s*[./_-]\s*(\d{1,2})\s*[./_-]\s*(20\d{2})(?!\d)"
+    datas=[]
+    for match in re.finditer(padrao_data,stem):
+        try: datas.append(date(int(match[3]),int(match[2]),int(match[1])))
+        except ValueError: pass
+    if len(datas)==1:
+        m=re.search(r"(?<!\d)(\d{1,2})\s+(?:a|até)\s+"+padrao_data,stem,re.I)
+        if m:
+            try:
+                inicio=date(int(m[4]),int(m[3]),int(m[1]))
+                if inicio<=datas[0]: datas.insert(0,inicio)
+            except ValueError: pass
+    sem_datas=re.sub(padrao_data," ",stem)
+    meses=set()
+    for match in re.finditer(r"(?<!\d)(0?[1-9]|1[0-2])\s*[./_ -]\s*(20\d{2})(?!\d)",sem_datas):
+        meses.add(f"{int(match[1]):02d}/{match[2]}")
+    nomes_mes={"janeiro":1,"jan":1,"fevereiro":2,"fev":2,"marco":3,"mar":3,"abril":4,"abr":4,
+               "maio":5,"mai":5,"junho":6,"jun":6,"julho":7,"jul":7,"agosto":8,"ago":8,
+               "setembro":9,"set":9,"outubro":10,"out":10,"novembro":11,"nov":11,"dezembro":12,"dez":12}
+    for match in re.finditer(r"\b("+"|".join(nomes_mes)+r")\s+(?:de\s+)?(20\d{2})\b",normalizar_texto(sem_datas)):
+        meses.add(f"{nomes_mes[match[1]]:02d}/{match[2]}")
+    periodo=(datas[0],datas[1]) if len(datas)==2 and datas[0]<=datas[1] else ()
+    # Uma faixa de datas em dois meses não determina a competência de faturamento.
+    if not meses and periodo and (periodo[0].year,periodo[0].month)==(periodo[1].year,periodo[1].month):
+        meses.add(periodo[0].strftime("%m/%Y"))
+    mes=next(iter(meses)) if len(meses)==1 else None
+    parte,complemento,_=sugerir_selecao_parte(nome)
+    return {"municipio":mun,"competencia":mes,"periodo":periodo,"parte":parte,"complemento":complemento,
+            "municipios_encontrados":achados}
+
+
+def sugestao_comum(sugestoes,campo):
+    valores=[x.get(campo) for x in sugestoes]
+    return valores[0] if valores and valores[0] and all(v==valores[0] for v in valores) else None
+
+
+# ============================================================
+# MENSAGEM DE CONFERÊNCIA PARA O MUNICÍPIO
+# ============================================================
+def gerar_mensagem_inconsistencias(ocorrencias,municipio,competencia,detalhar=True):
+    if not ocorrencias: return ""
+    partes=sorted({str(r.get("Parte") or "Não identificada") for r in ocorrencias},key=normalizar_texto)
+    texto=["Prezados, boa tarde!","",
+           f"Durante a validação dos relatórios de {municipio}, referentes à competência {competencia}, identificamos os seguintes pontos para conferência ({', '.join(partes)}):",""]
+    for grav,titulo in (("Crítico","Divergências que exigem correção ou esclarecimento"),("Atenção","Pontos de atenção a conferir")):
+        grupo=[r for r in ocorrencias if r.get("Gravidade")==grav]
+        if not grupo: continue
+        texto.append(titulo+":")
+        por_tipo={}
+        for r in grupo: por_tipo.setdefault(str(r.get("Tipo") or "Conferência"),[]).append(r)
+        for tipo,rs in por_tipo.items():
+            texto.append(f"- {tipo} ({len(rs)} ocorrência(s)).")
+            if not detalhar: continue
+            vistas=set()
+            for r in rs:
+                identificacao=" | ".join(str(x) for x in [r.get("Parte"),r.get("Profissional"),("CRM "+str(r["CRM"])) if r.get("CRM") else "",r.get("Serviço")] if x)
+                a=str(r.get("Informado no relatório") or "").strip()
+                b=str(r.get("Referência / correção") or "").strip()
+                o=observacao_curta(r).strip()
+                # O texto conserva o caráter de referência, sem afirmar correção automática.
+                detalhe="; ".join(x for x in [identificacao,f"Informado: {a}" if a and a!="—" else "",f"Referência: {b}" if b and b!="—" else "",o] if x)
+                if not detalhe or detalhe in vistas: continue
+                vistas.add(detalhe)
+                texto.append("  "+detalhe)
+        texto.append("")
+    texto.extend(["Solicitamos a conferência dos pontos indicados e, quando necessário, o envio do relatório corrigido para prosseguimento do faturamento.","","Atenciosamente,"])
+    return "\n".join(texto)
+
+
+def mostrar_mensagem_inconsistencias(conferencias,municipio,competencia):
+    ocorrencias=[r for c in conferencias for r in c["ocorrencias"]]
+    if not ocorrencias: return
+    with st.expander("Gerar mensagem de inconsistências para o município",expanded=False):
+        partes=sorted({str(r.get("Parte") or "Não identificada") for r in ocorrencias},key=normalizar_texto)
+        parte=st.selectbox("Relatórios incluídos na mensagem",["Todas as partes"]+partes,key="mensagem_parte_2027") if len(partes)>1 else partes[0]
+        selecionadas=[r for r in ocorrencias if parte=="Todas as partes" or str(r.get("Parte") or "Não identificada")==parte]
+        detalhar=st.checkbox("Incluir nomes, CRMs e referências identificadas",value=True,key="mensagem_detalhar_2027")
+        mensagem=gerar_mensagem_inconsistencias(selecionadas,municipio,competencia,detalhar)
+        st.caption("Confira o destinatário e o conteúdo antes de enviar. Nenhum e-mail será enviado pelo sistema.")
+        st.code(mensagem,language=None)
+        st.download_button("Baixar mensagem (.txt)",mensagem.encode("utf-8"),"mensagem_inconsistencias.txt","text/plain",key="baixar_mensagem_2027")
+
+
+# ============================================================
+# COMPARAÇÃO INDEPENDENTE: ORIGINAL E CORRIGIDO
+# ============================================================
+def numero_comparacao(v,casas=6):
+    d=numero_desconto(v)
+    return d.quantize(Decimal(1).scaleb(-casas),rounding=ROUND_HALF_UP) if d is not None else None
+
+
+def texto_comparacao(v):
+    return "" if v is None or pd.isna(v) else str(v).strip()
+
+
+def total_desconto_comparacao(dados):
+    if dados.empty or "Desconto informado" not in dados: return None
+    vistos=set(); valores=[]
+    for r in dados.to_dict("records"):
+        chave=(r.get("Aba"),r.get("Bloco desconto"),r.get("Linha origem desconto",r.get("Linha do Excel")))
+        if chave in vistos: return None
+        vistos.add(chave)
+        bruto=numero_desconto(r.get("Bruto explícito desconto"))
+        desconto=numero_desconto(r.get("Desconto informado"))
+        if bruto==0 and desconto is None: continue
+        if desconto is None: return None
+        valores.append(desconto)
+    return sum(valores,Decimal("0")).quantize(Decimal(".01"),rounding=ROUND_HALF_UP) if valores else None
+
+
+def resumo_comparacao_versao(dados,atividades):
+    r=resumo_faturamento(dados,atividades)
+    resultado={"Valor bruto":numero_comparacao(r["Valor total"],2),"Profissionais":numero_comparacao(r["Profissionais"],0)}
+    for k,v in (("Plantões","Plantoes"),("Consultas","Consultas faturamento"),("Horas","Horas"),("Meses","Meses"),("Pacotes","Pacotes"),("Dias","Dias")):
+        resultado[k]=numero_comparacao(r[v])
+    # Separa os tipos sempre que identificados, sem perder a soma de faturamento.
+    resultado.pop("Consultas",None)
+    for k,v in (("Consultas","Consultas"),("Procedimentos","Procedimentos"),("Exames","Exames"),("Interconsultas","Interconsultas")):
+        resultado[k]=numero_comparacao(somar_coluna_segura(dados,v))
+    resultado["Desconto identificado"]=total_desconto_comparacao(dados)
+    return resultado
+
+
+def agrupar_comparacao_medicos(dados):
+    grupos={}
+    origens=Counter((r.get("Aba"),r.get("Bloco desconto"),r.get("Linha origem desconto",r.get("Linha do Excel"))) for r in dados.to_dict("records"))
+    for r in dados.to_dict("records"):
+        crm=texto_comparacao(r.get("CRM"))
+        nome=texto_comparacao(r.get("Profissional"))
+        ident=chave_profissional(nome,crm)
+        if not ident: continue
+        g=grupos.setdefault(ident,{"nomes":set(),"crms":set(),"bruto":Decimal(0),"desconto":Decimal(0),"desconto_completo":True,"quantidades":{k:Decimal(0) for k in CAMPOS_PRODUCAO}})
+        g["nomes"].add(nome); g["crms"].add(crm)
+        g["bruto"]+=numero_comparacao(r.get("Valor bruto")) or Decimal(0)
+        origem=(r.get("Aba"),r.get("Bloco desconto"),r.get("Linha origem desconto",r.get("Linha do Excel")))
+        desc=numero_comparacao(r.get("Desconto informado"))
+        if desc is None or origens[origem]>1: g["desconto_completo"]=False
+        else: g["desconto"]+=desc
+        for k in CAMPOS_PRODUCAO: g["quantidades"][k]+=numero_comparacao(r.get(k)) or Decimal(0)
+    return grupos
+
+
+def agrupar_comparacao_atividades(atividades):
+    grupos={}
+    if atividades is None or atividades.empty: return grupos
+    for r in atividades.to_dict("records"):
+        nome=texto_comparacao(r.get("Profissional")); crm=texto_comparacao(r.get("CRM"))
+        serv=texto_comparacao(r.get("Servico")); unidade=texto_comparacao(r.get("Unidade de medida")); cod=texto_comparacao(r.get("Codigo"))
+        # Mesmo CRM e descrição/unidade comparável; código é um campo que pode mudar.
+        chave=(chave_profissional(nome,crm),normalizar_texto(serv) or "codigo:"+normalizar_texto(cod),normalizar_texto(unidade) or normalizar_texto(r.get("Tipo","")))
+        g=grupos.setdefault(chave,{"nomes":set(),"crms":set(),"servicos":set(),"unidades":set(),"codigos":set(),"precos":set(),"qtd":Decimal(0),"bruto":Decimal(0)})
+        for k,v in (("nomes",nome),("crms",crm),("servicos",serv),("unidades",unidade),("codigos",cod)):
+            if v: g[k].add(v)
+        un=numero_comparacao(r.get("Valor unitario"))
+        q=numero_comparacao(r.get("Quantidade")) or Decimal(0)
+        bruto=numero_comparacao(r.get("Valor bruto"))
+        if un is not None: g["precos"].add(un)
+        g["qtd"]+=q; g["bruto"]+=bruto if bruto is not None and bruto!=0 else q*(un or Decimal(0))
+    return grupos
+
+
+def fmt_comparacao(v,dinheiro=False):
+    if v is None: return "Não identificado"
+    if dinheiro: return moeda_desconto(v)
+    return format(v.normalize(),"f").replace(".",",")
+
+
+def juntar_comparacao(valores):
+    return " / ".join(sorted(str(v) for v in valores if v)) or "—"
+
+
+def comparar_versoes_relatorio(d1,a1,d2,a2):
+    r1=resumo_comparacao_versao(d1,a1); r2=resumo_comparacao_versao(d2,a2)
+    resumo=[]
+    for campo,x in r1.items():
+        y=r2[campo]; moeda=campo in ("Valor bruto","Desconto identificado")
+        dif=y-x if x is not None and y is not None else None
+        resumo.append({"Indicador":campo,"Original":fmt_comparacao(x,moeda),"Corrigido":fmt_comparacao(y,moeda),"Diferença":fmt_comparacao(dif,moeda)})
+    def taxas_declaradas(dados):
+        valores={numero_desconto(v) for v in dados.get("Taxa desconto declarada",[])}
+        return " / ".join(percentual_desconto(v) for v in sorted(v for v in valores if v is not None)) or "Não identificado"
+    t1,t2=taxas_declaradas(d1),taxas_declaradas(d2)
+    resumo.append({"Indicador":"Percentual de desconto declarado","Original":t1,"Corrigido":t2,"Diferença":"Alterado" if t1!=t2 else "—"})
+    m1=agrupar_comparacao_medicos(d1); m2=agrupar_comparacao_medicos(d2)
+    medicos=[]
+    zero_m={"nomes":set(),"crms":set(),"bruto":Decimal(0),"desconto":Decimal(0),"desconto_completo":True,"quantidades":{k:Decimal(0) for k in CAMPOS_PRODUCAO}}
+    for chave in sorted(set(m1)|set(m2)):
+        x=m1.get(chave,zero_m); y=m2.get(chave,zero_m)
+        campos=[k for k in CAMPOS_PRODUCAO if x["quantidades"][k]!=y["quantidades"][k]]
+        alteracoes=[]
+        if x["nomes"]!=y["nomes"]: alteracoes.append("Nome")
+        if x["crms"]!=y["crms"]: alteracoes.append("CRM informado")
+        if x["bruto"].quantize(Decimal(".01"),rounding=ROUND_HALF_UP)!=y["bruto"].quantize(Decimal(".01"),rounding=ROUND_HALF_UP): alteracoes.append("Bruto")
+        dx=x["desconto"].quantize(Decimal(".01"),rounding=ROUND_HALF_UP) if x["desconto_completo"] else None
+        dy=y["desconto"].quantize(Decimal(".01"),rounding=ROUND_HALF_UP) if y["desconto_completo"] else None
+        if dx!=dy: alteracoes.append("Desconto")
+        alteracoes.extend(campos)
+        if chave in m1 and chave in m2 and not alteracoes: continue
+        medicos.append({"Situação":"Incluído" if chave not in m1 else "Retirado" if chave not in m2 else "Alterado",
+                        "Nome original":juntar_comparacao(x["nomes"]),"Nome corrigido":juntar_comparacao(y["nomes"]),
+                        "CRM original":juntar_comparacao(x["crms"]),"CRM corrigido":juntar_comparacao(y["crms"]),
+                        "Bruto original":moeda_desconto(x["bruto"]),"Bruto corrigido":moeda_desconto(y["bruto"]),
+                        "Diferença":moeda_desconto(y["bruto"]-x["bruto"]),"Desconto original":fmt_comparacao(dx,True),
+                        "Desconto corrigido":fmt_comparacao(dy,True),"Campos alterados":", ".join(alteracoes),
+                        "Quantitativos alterados":"; ".join(f"{k}: {fmt_comparacao(x['quantidades'][k])} → {fmt_comparacao(y['quantidades'][k])}" for k in campos)})
+    g1=agrupar_comparacao_atividades(a1); g2=agrupar_comparacao_atividades(a2)
+    zero_g={"nomes":set(),"crms":set(),"servicos":set(),"unidades":set(),"codigos":set(),"precos":set(),"qtd":Decimal(0),"bruto":Decimal(0)}
+    atividades=[]
+    def precos(v):
+        return " / ".join("R$ "+format(x.normalize(),"f").replace(".",",") for x in sorted(v)) or "—"
+    for chave in sorted(set(g1)|set(g2)):
+        x=g1.get(chave,zero_g); y=g2.get(chave,zero_g)
+        if chave in g1 and chave in g2 and all(x[k]==y[k] for k in ["servicos","unidades","codigos","precos","qtd","bruto"]): continue
+        atividades.append({"Situação":"Incluído" if chave not in g1 else "Retirado" if chave not in g2 else "Alterado",
+                           "Profissional":juntar_comparacao(y["nomes"] or x["nomes"]),"CRM":juntar_comparacao(y["crms"] or x["crms"]),
+                           "Serviço original":juntar_comparacao(x["servicos"]),"Serviço corrigido":juntar_comparacao(y["servicos"]),"Unidade":juntar_comparacao(y["unidades"] or x["unidades"]),
+                           "Código original":juntar_comparacao(x["codigos"]),"Código corrigido":juntar_comparacao(y["codigos"]),
+                           "Qtd. original":fmt_comparacao(x["qtd"]),"Qtd. corrigida":fmt_comparacao(y["qtd"]),
+                           "Unit. original":precos(x["precos"]),"Unit. corrigido":precos(y["precos"]),
+                           "Bruto original":moeda_desconto(x["bruto"]),"Bruto corrigido":moeda_desconto(y["bruto"])})
+    return {"resumo":resumo,"medicos":medicos,"atividades":atividades,
+            "bruto_original":r1["Valor bruto"],"bruto_corrigido":r2["Valor bruto"]}
+
+
+def render_comparar_relatorios():
+    with st.expander("Comparar original e corrigido",expanded=False):
+        st.caption("Compare duas versões da mesma parte. Nenhum destes arquivos será lançado por esta ferramenta.")
+        c1,c2=st.columns(2)
+        f1=c1.file_uploader("Relatório original",type=["xlsx","xlsm","ods"],key="comp_original_2027")
+        f2=c2.file_uploader("Relatório corrigido",type=["xlsx","xlsm","ods"],key="comp_corrigido_2027")
+        if f1 is None or f2 is None:
+            st.session_state.pop("comparacao_versoes_2027",None)
+            return
+        sug1,sug2=(sugerir_dados_arquivo(f.name,MUNICIPIOS) for f in (f1,f2))
+        if any(sug1[k] and sug2[k] and sug1[k]!=sug2[k] for k in ("municipio","competencia","parte")):
+            st.warning("Os nomes sugerem município, competência ou parte diferentes. Confira se são as versões que deseja comparar.")
+        cfg=[]
+        for col,f,prefixo in ((c1,f1,"original"),(c2,f2,"corrigido")):
+            b=f.getvalue(); h=hashlib.sha256(b).hexdigest()
+            try:
+                abas=listar_abas_planilha_cache(b,f.name)
+                escolhidas=col.multiselect("Abas para comparar",abas,default=abas if len(abas)==1 else [],key=f"comp_abas_{prefixo}_{h}")
+                cfg.append((f.name,b,h,tuple(escolhidas)))
+            except Exception as e:
+                col.error(f"Não foi possível abrir o arquivo: {e}")
+                st.session_state.pop("comparacao_versoes_2027",None)
+                return
+        assinatura=tuple((x[0],x[2],x[3]) for x in cfg)
+        if st.button("Comparar versões",disabled=not all(x[3] for x in cfg),key="executar_comparacao_2027"):
+            st.session_state.pop("comparacao_versoes_2027",None)
+            try:
+                leituras=[processar_relatorio_cache(b,nome,abas,PARSER_VERSION) for nome,b,h,abas in cfg]
+                if any(d.empty for d,a,diag in leituras):
+                    raise ValueError("Um dos arquivos não possui lançamentos reconhecidos nas abas selecionadas.")
+                (d1,a1,diag1),(d2,a2,diag2)=leituras
+                resultado=comparar_versoes_relatorio(d1,a1,d2,a2)
+                parcial=any(diag.empty or any(r.get("Situação")!="OK" or not r.get("Lançamentos válidos",0) for r in diag.to_dict("records")) for _,_,diag in leituras)
+                parcial_atividades=any(a.empty for _,a,_ in leituras)
+                st.session_state["comparacao_versoes_2027"]={"assinatura":assinatura,"resultado":resultado,"parcial":parcial,"parcial_atividades":parcial_atividades}
+            except Exception as e: st.error(f"Não foi possível comparar: {e}")
+        salvo=st.session_state.get("comparacao_versoes_2027",{})
+        if salvo.get("assinatura")!=assinatura: return
+        r=salvo["resultado"]
+        if salvo["parcial"]: st.warning("Comparação parcial: há abas ou blocos não reconhecidos. Veja apenas os dados lidos.")
+        if salvo["parcial_atividades"]: st.warning("Não foi possível identificar atividades em pelo menos uma versão. Confira os serviços manualmente.")
+        c1,c2,c3=st.columns(3)
+        c1.metric("Bruto original",moeda_desconto(r["bruto_original"]))
+        c2.metric("Bruto corrigido",moeda_desconto(r["bruto_corrigido"]))
+        c3.metric("Diferença",moeda_desconto(r["bruto_corrigido"]-r["bruto_original"]))
+        st.dataframe(pd.DataFrame(r["resumo"]),hide_index=True,use_container_width=True)
+        st.caption("A comparação agrupa valores e quantitativos lidos por profissional e serviço, não todas as fórmulas, formatação ou células do Excel. Mudanças de CRM ou descrição podem aparecer como registros retirados e incluídos.")
+        st.markdown("**Alterações identificadas**")
+        tabm,taba=st.tabs([f'Profissionais ({len(r["medicos"])})',f'Serviços ({len(r["atividades"])})'])
+        for tab,campo in ((tabm,"medicos"),(taba,"atividades")):
+            with tab:
+                if not r[campo]:
+                    st.info("Nenhuma diferença identificada nos campos comparados.")
+                else:
+                    t=pd.DataFrame(r[campo]); st.dataframe(t,hide_index=True,use_container_width=True,height=min(420,38+35*len(t)))
+                    st.download_button("Exportar alterações",csv_inconsistencias(t),f"comparacao_{campo}.csv","text/csv",key=f"baixar_comparacao_{campo}_2027")
+
 def render_validacao():
     st.title("Validar e faturar relatórios")
     mostrar_comprovante_lancamento()
+    render_comparar_relatorios()
+    arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,key="relatorios_validacao_2027")
+    sugestoes=[sugerir_dados_arquivo(a.name,MUNICIPIOS) for a in arquivos or []]
+    lote=hashlib.sha256(json.dumps([(a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in arquivos or []],ensure_ascii=False).encode()).hexdigest()[:24]
+    mun_sug=sugestao_comum(sugestoes,"municipio")
+    mes_sug=sugestao_comum(sugestoes,"competencia")
+    periodo_sug=sugestao_comum(sugestoes,"periodo")
     x,y=st.columns(2)
-    municipio=x.selectbox("Município / ente",MUNICIPIOS,index=None,placeholder="Selecione a linha de destino")
-    escolha=y.selectbox("Competência de faturamento", [f"{m:02d}/2027" for m in range(1,13)] + ["Outra competência (digitar manualmente)"])
-    if escolha == "Outra competência (digitar manualmente)":
-        texto_mes=y.text_input("Informe mês e ano",placeholder="Ex.: 12/2026",key="competencia_manual_validacao")
+    municipio=x.selectbox("Município / ente",MUNICIPIOS,index=MUNICIPIOS.index(mun_sug) if mun_sug in MUNICIPIOS else None,placeholder="Selecione a linha de destino",key=f"municipio_validacao_{lote}")
+    outra="Outra competência (digitar manualmente)"
+    opcoes_mes=[f"{m:02d}/2027" for m in range(1,13)]+[outra]
+    escolha=y.selectbox("Competência de faturamento",opcoes_mes,index=opcoes_mes.index(mes_sug) if mes_sug in opcoes_mes else len(opcoes_mes)-1 if mes_sug else None,placeholder="Selecione a competência",key=f"competencia_validacao_{lote}")
+    if escolha == outra:
+        texto_mes=y.text_input("Informe mês e ano",value=mes_sug or "",placeholder="Ex.: 12/2026",key=f"competencia_manual_validacao_{lote}")
         mes=normalizar_competencia_manual(texto_mes)
         if not mes:
             y.caption("Informe uma competência válida no formato MM/AAAA.")
     else:
         mes=escolha
+    if mun_sug or mes_sug:
+        st.caption("Sugestões pelo nome do arquivo: "+ " | ".join(v for v in [mun_sug,mes_sug] if v)+". Confira e altere se necessário.")
+    if len({s["municipio"] for s in sugestoes if s["municipio"]})>1 or len({s["competencia"] for s in sugestoes if s["competencia"]})>1:
+        st.warning("Os nomes dos arquivos sugerem municípios ou competências distintos. Separe os lotes ou confirme o destino correto.")
+    if periodo_sug and not mes_sug:
+        st.caption("Período identificado no nome do arquivo. A competência de faturamento deve ser selecionada separadamente.")
     somente_consulta=bool(mes and not mes.endswith("/2027"))
     if somente_consulta:
         y.info("Competência de outro ano: validação e consulta disponíveis, sem lançamento na planilha de 2027.")
     comps_servico=(mes,) if mes else ()
     periodo=()
-    periodo_manual=st.checkbox("Informar período de realização dos serviços",help="Utilize quando os relatórios abrangem um ou mais meses diferentes da competência de faturamento.")
+    periodo_manual=st.checkbox("Informar período de realização dos serviços",value=bool(periodo_sug),key=f"periodo_manual_{lote}",help="Utilize quando os relatórios abrangem um ou mais meses diferentes da competência de faturamento.")
     if periodo_manual and mes:
         mm,aa=map(int,mes.split("/"))
         c1,c2=st.columns(2)
-        inicio=c1.date_input("Início do período",value=date(aa,mm,1),format="DD/MM/YYYY",key=f"inicio_servicos_{mes}")
-        fim=c2.date_input("Fim do período",value=date(aa,mm,monthrange(aa,mm)[1]),format="DD/MM/YYYY",key=f"fim_servicos_{mes}")
+        inicio=c1.date_input("Início do período",value=periodo_sug[0] if periodo_sug else date(aa,mm,1),format="DD/MM/YYYY",key=f"inicio_servicos_{lote}_{mes}")
+        fim=c2.date_input("Fim do período",value=periodo_sug[1] if periodo_sug else date(aa,mm,monthrange(aa,mm)[1]),format="DD/MM/YYYY",key=f"fim_servicos_{lote}_{mes}")
         try:
             comps_servico=competencias_do_periodo(inicio,fim)
             periodo=(inicio.isoformat(),fim.isoformat())
@@ -3714,7 +4021,6 @@ def render_validacao():
         st.caption("Competências das tabelas: "+", ".join(comps_servico)+". Lançamento: "+mes+".")
         if len(comps_servico)>1:
             st.info("Relatórios com quantitativo agregado: se houver mudanças de valor, confirme a distribuição dos serviços por mês. O total será lançado apenas na competência de faturamento.")
-    arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True)
     with st.expander("Tabelas oficiais ICISMEP · consulta e alterações"):
         st.caption("Busca automática de todas as publicações das competências abrangidas. A comparação não determina a vigência específica de cada serviço.")
         if st.button("Consultar tabelas do período",disabled=not comps_servico):
@@ -3793,6 +4099,7 @@ def render_validacao():
         except Exception:
             c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Desconto não conferido","Arquivo":a["arquivo"],"Parte":a["parte"],"Profissional":"","CRM":"","Informado no relatório":"—","Referência / correção":"Conferência manual","Observação curta":"Não foi possível concluir a leitura dos descontos.","Detalhe":"Não foi possível concluir a leitura dos descontos.","Ação recomendada":"Confira o desconto no relatório original."})
     criticos,alertas=mostrar_central(conferencias)
+    mostrar_mensagem_inconsistencias(conferencias,municipio,mes)
     st.subheader("Conferência e valores por relatório")
     payloads=[]
     for a,conf in zip(analises,conferencias):
