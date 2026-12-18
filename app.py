@@ -16,8 +16,8 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.3-2027"
-PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
+VERSAO = "5.5-2027"
+PARSER_VERSION = "3.21-leitura-desconto"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
 
@@ -826,6 +826,39 @@ def localizar_linha_producao_associada(planilha, numero_linha, coluna_profission
     return numero_linha
 
 
+def numero_desconto(valor):
+    """Valor monetário explícito; ausência ou erro não vira zero."""
+    if valor is None or pd.isna(valor) or isinstance(valor,bool):
+        return None
+    if isinstance(valor,(Decimal,int,float)):
+        d=Decimal(str(valor))
+        return d if d.is_finite() else None
+    t=str(valor).strip().replace("R$","").replace("\xa0","").replace(" ","")
+    if "," in t:
+        t=t.replace(".","").replace(",",".")
+    if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?",t):
+        return None
+    try:
+        d=Decimal(t)
+        return d if d.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def localizar_desconto_cabecalho(cabecalho):
+    candidatos=[]
+    for i,v in enumerate(cabecalho):
+        texto=str(v).strip()
+        # Não confundir com abatimentos, retenções, descontos extraordinários ou total final.
+        m=re.fullmatch(r"desconto(?:\s*(?:de\s*)?\(?\s*(\d+(?:[.,]\d+)?)\s*%\s*\)?)?",texto,re.I)
+        if m:
+            taxa=Decimal(m.group(1).replace(",","."))/100 if m.group(1) else None
+            candidatos.append((i,taxa))
+    if len(candidatos)!=1:
+        return None,None,"Coluna de desconto não localizada" if not candidatos else "Colunas de desconto ambíguas"
+    return candidatos[0][0],candidatos[0][1],""
+
+
 def ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, nome_aba):
     planilha = abrir_planilha_pandas(arquivo_bytes, nome_arquivo, sheet_name=nome_aba, header=None, dtype=object)
 
@@ -849,6 +882,8 @@ def ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, nome_aba):
 
         colunas_prod = localizar_colunas_producao_multilinha(planilha, linha_cabecalho)
         colunas_gen = localizar_colunas_modelo_generico(cabecalho)
+        coluna_desconto,taxa_declarada,problema_desconto=localizar_desconto_cabecalho(cabecalho)
+        inicio_registros=len(registros)
         colunas_horas.update(colunas_prod["Horas"])
         linha_final = cabecalhos[posicao + 1] if posicao + 1 < len(cabecalhos) else len(planilha)
 
@@ -968,7 +1003,31 @@ def ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, nome_aba):
                     **producao,
                     "Valor bruto": valor_bruto,
                     "Valor final": valor_final,
+                    "Bruto explícito desconto": numero_desconto(planilha.iat[linha_producao,colunas_gen["valor_bruto"]]) if colunas_gen["valor_bruto"] is not None else None,
+                    "Desconto informado": numero_desconto(planilha.iat[linha_producao,coluna_desconto]) if coluna_desconto is not None else None,
+                    "Taxa desconto declarada": taxa_declarada,
+                    "Problema desconto": problema_desconto,
+                    "Bloco desconto": linha_cabecalho+1,
+                    "Linha origem desconto": linha_producao+1,
                 })
+
+        # Totais explícitos após a última linha de produção: verificam a soma
+        # sem contabilizar novamente rodapés nem confundir outros abatimentos.
+        bloco=registros[inicio_registros:]
+        if bloco and coluna_desconto is not None:
+            ultima=max(r["Linha do Excel"] for r in bloco)
+            totais=[]
+            for i in range(ultima,linha_final):
+                rotulos=[normalizar_texto(planilha.iat[i,j]) for j in range(coluna_desconto)]
+                comum=any(re.fullmatch(r"total(?: geral)?|soma(?: .*)?",t) for t in rotulos)
+                global_=len(cabecalhos)==1 and "valor total dos servicos medicos" in rotulos
+                if comum or global_:
+                    valor_total_desc=numero_desconto(planilha.iat[i,coluna_desconto])
+                    bruto_total=numero_desconto(planilha.iat[i,colunas_gen["valor_bruto"]]) if colunas_gen["valor_bruto"] is not None else None
+                    # Ignora tabelas auxiliares de quantitativos (também rotuladas TOTAL).
+                    if valor_total_desc is not None or bruto_total is not None:
+                        totais.append((i+1,valor_total_desc))
+            bloco[0]["Totais desconto declarados"]=totais
 
     dados = pd.DataFrame(registros)
     atividades_df = pd.DataFrame(atividades)
@@ -3251,6 +3310,178 @@ def mostrar_comparacao_compacta(item,precos):
             st.dataframe(pd.DataFrame(p["_publicacoes"]),hide_index=True,use_container_width=True,height=min(360,38+35*len(p["_publicacoes"])),column_config={"PDF":st.column_config.LinkColumn("PDF oficial"),"Referência":st.column_config.TextColumn(width="large")})
 
 # ============================================================
+# CONFERÊNCIA DO DESCONTO POR FATURAMENTO ANTERIOR
+# ============================================================
+def competencia_anterior(competencia):
+    m,a=map(int,competencia.split("/"))
+    return f"{m-1:02d}/{a}" if m>1 else f"12/{a-1}"
+
+
+def taxa_desconto_mensal(total_anterior):
+    # "Acima de": limites estritos, faixas não acumulativas.
+    if total_anterior > Decimal("1500000"): return Decimal(".02")
+    if total_anterior > Decimal("1000000"): return Decimal(".015")
+    if total_anterior > Decimal("600000"): return Decimal(".01")
+    return Decimal("0")
+
+
+def percentual_desconto(taxa):
+    if taxa is None: return "—"
+    return format((taxa*100).normalize(),"f").replace(".",",")+"%"
+
+
+def total_anterior_historico(registros,municipio,comp_anterior):
+    selecionados=[r for r in registros if str(r.get("competencia",""))==comp_anterior and normalizar_texto(r.get("municipio"))==normalizar_texto(municipio)]
+    if not selecionados: return None,0
+    valores=[numero_desconto(r.get("valor_total")) for r in selecionados]
+    if any(v is None or v<0 for v in valores): raise ValueError("Valor inválido no histórico anterior.")
+    return sum((v.quantize(Decimal(".01"),rounding=ROUND_HALF_UP) for v in valores),Decimal("0")),len(selecionados)
+
+
+def mostrar_base_desconto(municipio,competencia):
+    anterior=competencia_anterior(competencia)
+    total=None; quantidade=0; fonte=""
+    chave=(municipio,anterior)
+    st.subheader("Conferência do desconto")
+    # O histórico ativo é lido diretamente pelo Apps Script do Google Sheets.
+    # Snapshot por análise, com atualização explícita para reduzir chamadas.
+    ref=st.session_state.get("base_desconto_2027")
+    atualizar=st.button("Atualizar faturamento anterior",key="atualizar_base_desconto")
+    if atualizar or not ref or ref["chave"]!=chave:
+        ref={"chave":chave,"total":None,"quantidade":0,"erro":""}
+        if anterior.endswith("/2027"):
+            try:
+                total,quantidade=total_anterior_historico(recarregar_historico(),municipio,anterior)
+                ref.update(total=total,quantidade=quantidade)
+            except Exception:
+                ref["erro"]="Não foi possível consultar o histórico ativo."
+        else:
+            ref["erro"]="O histórico conectado contempla apenas 2027."
+        st.session_state["base_desconto_2027"]=ref
+    total=ref["total"]; quantidade=ref["quantidade"]
+    if total is not None:
+        fonte=f"Histórico ativo do Google Sheets ({quantidade} relatório(s))"
+        st.caption("Confira se o faturamento anterior está fechado e se todas as partes foram registradas.")
+    else:
+        st.warning((ref.get("erro") or "Não há relatórios ativos para o mês anterior.")+" Informe o valor bruto anterior da planilha, se disponível.")
+        manual=st.text_input(f"Faturamento bruto de {anterior} (R$)",placeholder="Ex.: 1.200.000,00",key=f"base_desconto_manual_{municipio}_{anterior}")
+        total=numero_desconto(manual)
+        if total is not None and total<0: total=None
+        if manual.strip() and total is None:
+            st.error("Informe um valor monetário válido e não negativo.")
+        fonte="Valor informado manualmente" if total is not None else "Base anterior indisponível"
+    taxa=taxa_desconto_mensal(total) if total is not None else None
+    c1,c2,c3=st.columns([1,1.4,1])
+    c1.metric("Competência anterior",anterior)
+    c2.metric("Faturamento bruto anterior",formatar_moeda(total) if total is not None else "—")
+    c3.metric("Desconto esperado",percentual_desconto(taxa))
+    st.caption(f"Fonte: {fonte}. Critérios: acima de R$ 600 mil (1%), R$ 1 milhão (1,5%) e R$ 1,5 milhão (2%).")
+    return {"anterior":anterior,"total":total,"taxa":taxa,"fonte":fonte,"automatico":ref["total"] is not None,"quantidade":quantidade}
+
+
+def moeda_desconto(d):
+    valor=d.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)
+    return formatar_moeda(valor if valor else Decimal("0"))
+
+
+def conferir_desconto_relatorio(item,base_desc):
+    taxa=base_desc["taxa"]
+    ocorrencias=[]; linhas=[]; incompleto=False; bruto_incompleto=False
+    soma_bruto=Decimal("0"); soma_informado=Decimal("0"); soma_esperado=Decimal("0")
+    vistos=set(); blocos={}; taxas=set()
+    def alerta(tipo,r,informado,referencia,obs):
+        ocorrencias.append({"Gravidade":"Atenção","Tipo":tipo,"Arquivo":item["arquivo"],"Parte":item["parte"],
+            "Aba":r.get("Aba",""),"Linha do Excel":r.get("Linha do Excel",""),"Profissional":r.get("Profissional",""),
+            "CRM":r.get("CRM",""),"Tipo de serviço":"Geral / cadastro","Serviço":"","Informado no relatório":informado,
+            "Referência / correção":referencia,"Observação curta":obs,"Detalhe":obs,"Ação recomendada":"Confira o relatório original. O valor bruto do lançamento não será modificado."})
+    if taxa is None:
+        alerta("Base anterior do desconto indisponível",{},"Não disponível","Faturamento bruto de "+base_desc["anterior"],"Não foi possível confirmar o percentual aplicável.")
+    for r in item["dados"].to_dict("records"):
+        bloco=(r.get("Aba",""),r.get("Bloco desconto"))
+        origem=(bloco,r.get("Linha origem desconto",r.get("Linha do Excel")))
+        bruto=numero_desconto(r.get("Bruto explícito desconto"))
+        desc=numero_desconto(r.get("Desconto informado"))
+        declarada=numero_desconto(r.get("Taxa desconto declarada"))
+        problema=r.get("Problema desconto")
+        if not isinstance(problema,str): problema=""
+        if origem in vistos:
+            incompleto=True; bruto_incompleto=True
+            if bloco in blocos: blocos[bloco]["incompleto"]=True
+            alerta("Origem de desconto compartilhada",r,"Linha de valor repetida","Conferência manual","Mais de um profissional associado à mesma célula; não somar em duplicidade.")
+            continue
+        vistos.add(origem)
+        info=blocos.setdefault(bloco,{"brutos":[],"valores":[],"totais":[],"r":r,"incompleto":False,"declarada":declarada,"problema":problema})
+        if isinstance(r.get("Totais desconto declarados"),list):
+            info["totais"].extend(r["Totais desconto declarados"])
+        if bruto is None or bruto<0:
+            incompleto=True; bruto_incompleto=True; info["incompleto"]=True
+            alerta("Base do desconto não localizada",r,"Valor bruto indisponível","Conferir valor bruto","Não é possível calcular esta linha com segurança.")
+            continue
+        if bruto==0 and (desc is None or desc==0):
+            continue
+        soma_bruto+=bruto; info["brutos"].append(bruto)
+        if declarada is not None: taxas.add(declarada)
+        esperado=bruto*taxa if taxa is not None else None
+        if esperado is not None: soma_esperado+=esperado
+        if desc is None:
+            incompleto=True; info["incompleto"]=True
+            # Um relatório sem coluna, quando a regra é 0%, não prova a ausência de descontos extraordinários.
+            if not problema:
+                alerta("Desconto não conferível",r,"Valor não identificado",moeda_desconto(esperado) if esperado is not None else "Conferir manualmente","Célula de desconto vazia ou inválida.")
+            resultado="Não conferido"
+        else:
+            soma_informado+=desc; info["valores"].append(desc)
+            referencia=taxa if taxa is not None else declarada
+            if referencia is not None and abs(desc-bruto*referencia)>Decimal(".0050001"):
+                resultado="Divergente" if taxa is not None else "Diverge do cabeçalho"
+                alerta("Valor do desconto divergente" if taxa is not None else "Cálculo diverge do desconto declarado",r,
+                       moeda_desconto(desc),moeda_desconto(bruto*referencia),
+                       "Desconto a maior." if desc>bruto*referencia else "Desconto a menor.")
+            else:
+                resultado="Coerente" if taxa is not None else "Percentual não confirmado"
+        linhas.append({"Aba":r.get("Aba",""),"Linha":r.get("Linha do Excel",""),"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),
+                      "Bruto":moeda_desconto(bruto),"Desconto informado":moeda_desconto(desc) if desc is not None else "—",
+                      "Desconto esperado":moeda_desconto(esperado) if esperado is not None else "—",
+                      "Diferença":moeda_desconto(desc-esperado) if desc is not None and esperado is not None else "—","Resultado":resultado})
+    for bloco,i in blocos.items():
+        r=i["r"]; declarada=i["declarada"]
+        if i["problema"] and i["brutos"]:
+            esperado_bloco=sum(i["brutos"],Decimal("0"))*taxa if taxa is not None else None
+            alerta("Desconto não conferível",{**r,"Profissional":"","CRM":"","Linha do Excel":bloco[1]},
+                   "Coluna não identificada",moeda_desconto(esperado_bloco) if esperado_bloco is not None else "Conferência manual",i["problema"]+".")
+        if declarada is not None and taxa is not None and declarada!=taxa:
+            alerta("Percentual de desconto divergente",{**r,"Profissional":"","CRM":"","Linha do Excel":bloco[1]},
+                   percentual_desconto(declarada),percentual_desconto(taxa),"Percentual do cabeçalho diferente da faixa do mês anterior.")
+        if i["incompleto"]: continue
+        total_linhas=sum(i["valores"],Decimal("0"))
+        total_arredondado=sum((x.quantize(Decimal(".01"),rounding=ROUND_HALF_UP) for x in i["valores"]),Decimal("0"))
+        for linha,total in i["totais"]:
+            if total is None or min(abs(total-total_linhas),abs(total-total_arredondado))>Decimal(".0050001"):
+                alerta("Total de desconto divergente",{**r,"Profissional":"","CRM":"","Linha do Excel":linha},
+                       moeda_desconto(total) if total is not None else "Total não identificado",moeda_desconto(total_linhas),"Total declarado não corresponde à soma das linhas de desconto.")
+    return {"ocorrencias":ocorrencias,"linhas":linhas,"bruto":soma_bruto,
+            "informado":None if incompleto else soma_informado,
+            "esperado":soma_esperado if taxa is not None and not bruto_incompleto else None,
+            "taxas":taxas,"incompleto":incompleto}
+
+
+def mostrar_resultado_desconto(item,desc):
+    with st.expander("Conferência do desconto desta parte",expanded=False):
+        c1,c2,c3=st.columns(3)
+        c1.metric("Desconto no relatório",moeda_desconto(desc["informado"]) if desc["informado"] is not None else "—")
+        c2.metric("Desconto esperado",moeda_desconto(desc["esperado"]) if desc["esperado"] is not None else "—")
+        c3.metric("Diferença",moeda_desconto(desc["informado"]-desc["esperado"]) if desc["informado"] is not None and desc["esperado"] is not None else "—")
+        if desc["taxas"]: st.caption("Percentual identificado no cabeçalho: "+", ".join(percentual_desconto(x) for x in sorted(desc["taxas"])))
+        if desc["incompleto"]:
+            st.warning("Conferência parcial: há valores ausentes ou ambíguos. Nenhuma diferença total foi presumida.")
+        if desc["ocorrencias"]: st.warning(f'{len(desc["ocorrencias"])} alerta(s) de desconto. Confira a Central de Inconsistências.')
+        elif not desc["incompleto"]: st.success("Desconto coerente nas linhas e totais identificados.")
+        if desc["linhas"]:
+            st.dataframe(pd.DataFrame(desc["linhas"]),hide_index=True,use_container_width=True,height=min(420,38+35*len(desc["linhas"])))
+        st.caption("Esta conferência é independente do abatimento de valor excedente e não altera o faturamento bruto.")
+
+
+# ============================================================
 # CONFIRMAÇÃO DE LANÇAMENTO — PRÉVIA E RECIBO
 # ============================================================
 def assinatura_lancamento(payloads,responsavel,perfil):
@@ -3325,11 +3556,15 @@ def mostrar_comprovante_lancamento():
             st.rerun()
 
 
-def render_confirmacao_lancamento(payloads,municipio,mes,alertas):
+def render_confirmacao_lancamento(payloads,municipio,mes,alertas,comps_servico=(),ocorrencias=(),chave_periodo=(),base_desc=None):
     st.subheader("Confirmação de lançamento")
     assinatura=assinatura_lancamento(payloads,usuario_logado_nome(),usuario_logado_perfil())
+    # Uma única autorização final vale apenas para os relatórios e alertas conferidos.
+    revisao=json.dumps([assinatura,alertas,comps_servico,ocorrencias,chave_periodo],sort_keys=True,ensure_ascii=False,default=str)
+    assinatura=hashlib.sha256(revisao.encode("utf-8")).hexdigest()
     previa=st.session_state.get("previa_2027",{})
-    if previa.get("assinatura")!=assinatura:
+    if previa and previa.get("assinatura")!=assinatura:
+        limpar_previa_lancamento()
         previa={}
     with st.container(border=True):
         st.markdown(f"**Destino: {municipio} · {mes}**")
@@ -3390,10 +3625,18 @@ def render_confirmacao_lancamento(payloads,municipio,mes,alertas):
             st.dataframe(pd.DataFrame([{"Parte":p["parte"],**{v:p[k] for k,v in campos.items()}} for p in payloads]),hide_index=True,use_container_width=True)
             st.caption("Quantitativos apenas dos arquivos selecionados. O total de médicos únicos e os totais acumulados são recalculados pelo Google Sheets; a fórmula do prestador é preservada.")
         if alertas:
-            st.warning(f"{alertas} alerta(s) já revisado(s). A confirmação não corrige os dados originais.")
+            st.warning(f"{alertas} alerta(s) de atenção. Confira antes de autorizar o lançamento; os dados originais não serão corrigidos automaticamente.")
+        texto_confirmacao="Conferi os relatórios, o município, a competência, as partes e os valores acima"
+        if alertas:
+            texto_confirmacao+=", incluindo os alertas de atenção"
+        if len(comps_servico)>1:
+            texto_confirmacao+=", e a distribuição dos serviços por competência"
+        if base_desc:
+            texto_confirmacao+=". Conferi também a referência do desconto ou a sua indisponibilidade"
+        texto_confirmacao+=". Autorizo o lançamento."
         # A autorização é renovada quando a consulta ou a opção de substituição muda.
         chave_final=f"confirmacao_final_{numero}_{int(bool(substituir))}"
-        ok=st.checkbox("Confirmo o município, a competência, as partes e os valores acima.",key=chave_final)
+        ok=st.checkbox(texto_confirmacao,key=chave_final)
         esquerda,direita=st.columns([1,2])
         if esquerda.button("Cancelar prévia",key="cancelar_previa_2027",use_container_width=True):
             limpar_previa_lancamento()
@@ -3404,6 +3647,13 @@ def render_confirmacao_lancamento(payloads,municipio,mes,alertas):
             # Reconsultamos também antes da gravação para não aprovar uma prévia desatualizada.
             try:
                 with st.spinner("Revalidando o destino e a situação da planilha…"):
+                    if base_desc and base_desc.get("automatico"):
+                        total_anterior,q_anterior=total_anterior_historico(recarregar_historico(),municipio,base_desc["anterior"])
+                        if total_anterior!=base_desc["total"] or q_anterior!=base_desc["quantidade"]:
+                            limpar_previa_lancamento()
+                            st.session_state.pop("base_desconto_2027",None)
+                            st.warning("O faturamento anterior mudou. Atualize a conferência do desconto antes de lançar.")
+                            return
                     nova=chamada_2027("previsualizar",relatorios=payloads)
                 if assinatura_destino(nova)!=assinatura_destino(ret):
                     limpar_previa_lancamento()
@@ -3489,6 +3739,7 @@ def render_validacao():
         except Exception as e: st.error(f"{a.name}: {e}")
     if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes or not comps_servico):
         st.session_state.pop("analises_2027",None)
+        st.session_state.pop("base_desconto_2027",None)
         limpar_previa_lancamento()
         st.session_state.pop("recibo_lancamento_2027",None)
         for chave in list(st.session_state):
@@ -3533,9 +3784,17 @@ def render_validacao():
     except Exception as erro:
         st.error(f"Não foi possível concluir a validação: {erro}")
         return
+    base_desc=mostrar_base_desconto(municipio,mes)
+    for a,c in zip(analises,conferencias):
+        try:
+            desc=conferir_desconto_relatorio(a,base_desc)
+            c["desconto"]=desc
+            c["ocorrencias"].extend(desc["ocorrencias"])
+        except Exception:
+            c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Desconto não conferido","Arquivo":a["arquivo"],"Parte":a["parte"],"Profissional":"","CRM":"","Informado no relatório":"—","Referência / correção":"Conferência manual","Observação curta":"Não foi possível concluir a leitura dos descontos.","Detalhe":"Não foi possível concluir a leitura dos descontos.","Ação recomendada":"Confira o desconto no relatório original."})
     criticos,alertas=mostrar_central(conferencias)
     st.subheader("Conferência e valores por relatório")
-    payloads=[]; revisados=[]
+    payloads=[]
     for a,conf in zip(analises,conferencias):
         with st.container(border=True):
             resumo=conf["resumo"]
@@ -3555,6 +3814,8 @@ def render_validacao():
             if a.get("atividades") is not None and not a["atividades"].empty:
                 with st.expander("Comparação de valores com publicações oficiais",expanded=len(analises)==1):
                     mostrar_comparacao_compacta(a,conf.get("precos_oficiais",[]))
+            if conf.get("desconto"):
+                mostrar_resultado_desconto(a,conf["desconto"])
             with st.expander("Produção, atividades e diagnóstico"):
                 mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
             if criticos or somente_consulta:
@@ -3562,8 +3823,6 @@ def render_validacao():
             try:
                 p=preparar_lancamento(a,a["parte"])
                 payloads.append(p)
-                texto=("Conferi este relatório, os alertas e a distribuição dos serviços por competência" if len(comps_servico)>1 else "Conferi este relatório e seus alertas de atenção") if alertas_item else "Conferi este relatório"
-                revisados.append(st.checkbox(texto,key="rev_"+a["hash"]))
             except Exception as e: st.error(str(e))
     if somente_consulta:
         st.session_state.pop("previa_2027",None)
@@ -3575,10 +3834,13 @@ def render_validacao():
         return
     if usuario_logado_perfil() not in ("Administrador","Lançador"):
         st.info("Seu perfil pode validar, mas não registrar relatórios."); return
-    if len(payloads)!=len(analises) or not all(revisados):
+    if len(payloads)!=len(analises):
         limpar_previa_lancamento()
-        st.info("Confirme a conferência de cada relatório para habilitar o envio."); return
-    render_confirmacao_lancamento(payloads,municipio,mes,alertas)
+        st.error("Não foi possível preparar todos os relatórios. Revise os erros antes de registrar."); return
+    render_confirmacao_lancamento(payloads,municipio,mes,alertas,
+                                  comps_servico=comps_servico,
+                                  ocorrencias=[c["ocorrencias"] for c in conferencias],
+                                  chave_periodo=(chave_periodo,base_desc),base_desc=base_desc)
 
 # ============================================================
 # LAYOUT E PAINEL DE ACOMPANHAMENTO
