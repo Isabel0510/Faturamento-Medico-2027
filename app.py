@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.2-2027"
+VERSAO = "5.3-2027"
 PARSER_VERSION = "3.20-ignora-linhas-totalizadoras"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -3250,8 +3250,188 @@ def mostrar_comparacao_compacta(item,precos):
             if p.get("Observação"): st.caption(p["Observação"])
             st.dataframe(pd.DataFrame(p["_publicacoes"]),hide_index=True,use_container_width=True,height=min(360,38+35*len(p["_publicacoes"])),column_config={"PDF":st.column_config.LinkColumn("PDF oficial"),"Referência":st.column_config.TextColumn(width="large")})
 
+# ============================================================
+# CONFIRMAÇÃO DE LANÇAMENTO — PRÉVIA E RECIBO
+# ============================================================
+def assinatura_lancamento(payloads,responsavel,perfil):
+    # Vincula a aprovação a todo o conteúdo enviado, e não apenas ao nome do arquivo.
+    texto=json.dumps([responsavel,perfil,payloads],sort_keys=True,ensure_ascii=False,default=str)
+    return hashlib.sha256(texto.encode("utf-8")).hexdigest()
+
+
+def assinatura_destino(ret):
+    # Só usa informações retornadas pela integração atual; não inventa totais.
+    conflitos=sorted([(str(x["id"]),str(x["parte"]),str(x.get("hash","")),
+                       valor_historico_centavos(x["valor_total"])) for x in ret.get("conflitos",[])])
+    return (str(ret["aba"]),int(ret["linha"]),valor_historico_centavos(ret["valor_atual"]),
+            bool(ret.get("pode_substituir")),tuple(conflitos))
+
+
+def montar_previa_lancamento(payloads,ret,substituir=()):
+    atual=valor_historico_centavos(ret["valor_atual"])
+    ids=set(substituir)
+    conflitos=ret.get("conflitos",[])
+    if ids and ids!={x["id"] for x in conflitos}:
+        raise ValueError("A substituição não corresponde aos conflitos verificados.")
+    removidos=[x for x in conflitos if x["id"] in ids]
+    anteriores={normalizar_texto(x["parte"]):valor_historico_centavos(x["valor_total"]) for x in removidos}
+    linhas=[]
+    for p in payloads:
+        nome=normalizar_texto(p["parte"])
+        novo=valor_historico_centavos(p["valor_total"])
+        velho=anteriores.get(nome,0)
+        linhas.append({"Parte":p["parte"],"Arquivo":p["arquivo"],
+                       "Ação":"Substituir" if nome in anteriores else "Adicionar",
+                       "Valor anterior":velho,"Valor do relatório":novo,
+                       "Variação":novo-velho})
+    entrada=sum(x["Valor do relatório"] for x in linhas)
+    retirada=sum(valor_historico_centavos(x["valor_total"]) for x in removidos)
+    return {"atual":atual,"entrada":entrada,"retirada":retirada,
+            "variacao":entrada-retirada,"projetado":atual+entrada-retirada,"linhas":linhas}
+
+
+def tabela_previa_lancamento(prev):
+    tabela=pd.DataFrame(prev["linhas"])
+    for col in ("Valor anterior","Valor do relatório","Variação"):
+        tabela[col]=tabela[col].map(lambda v:formatar_moeda(v/100))
+    return tabela
+
+
+def limpar_previa_lancamento():
+    st.session_state.pop("previa_2027",None)
+    for chave in list(st.session_state):
+        if chave.startswith("confirmacao_final_") or chave.startswith("substituir_previa_") or chave.startswith("motivo_previa_"):
+            st.session_state.pop(chave,None)
+
+
+def mostrar_comprovante_lancamento():
+    r=st.session_state.get("recibo_lancamento_2027")
+    if not r: return
+    with st.container(border=True):
+        st.success("Lançamento confirmado pelo Google Sheets")
+        st.markdown(f'**{r["municipio"]} · {r["competencia"]}**')
+        st.caption(f'Aba {r["aba"]} · linha {r["linha"]} · responsável: {r["responsavel"]}')
+        c1,c2,c3=st.columns(3)
+        c1.metric("Relatórios enviados",len(r["partes"]))
+        c2.metric("Total da linha após o lançamento",formatar_moeda(r["valor_total"]))
+        c3.metric("Médicos únicos na linha",formatar_numero(r["profissionais"]))
+        st.dataframe(pd.DataFrame([{"Parte":x["Parte"],"Ação":x["Ação"],"Valor registrado":formatar_moeda(x["Valor do relatório"]/100)} for x in r["partes"]]),
+                     hide_index=True,use_container_width=True)
+        if r["divergencia"]:
+            st.warning("O total retornado pela planilha difere da prévia. Consulte o histórico antes de realizar outro lançamento.")
+        st.caption("Confirmação da resposta da integração; o histórico permanece disponível para consulta.")
+        if st.button("Fechar comprovante",key="fechar_recibo_2027"):
+            st.session_state.pop("recibo_lancamento_2027",None)
+            st.rerun()
+
+
+def render_confirmacao_lancamento(payloads,municipio,mes,alertas):
+    st.subheader("Confirmação de lançamento")
+    assinatura=assinatura_lancamento(payloads,usuario_logado_nome(),usuario_logado_perfil())
+    previa=st.session_state.get("previa_2027",{})
+    if previa.get("assinatura")!=assinatura:
+        previa={}
+    with st.container(border=True):
+        st.markdown(f"**Destino: {municipio} · {mes}**")
+        st.caption(f"Google Sheets 2027 · {len(payloads)} relatório(s) selecionado(s) · responsável: {usuario_logado_nome()}")
+        if st.button("Atualizar prévia e conferir duplicidades" if previa else "Conferir destino e valores",
+                     key="consultar_previa_2027",use_container_width=True):
+            limpar_previa_lancamento()
+            previa={}
+            try:
+                with st.spinner("Conferindo a linha de destino no Google Sheets…"):
+                    ret=chamada_2027("previsualizar",relatorios=payloads)
+                    assinatura_destino(ret)
+                numero=st.session_state.get("contador_previa_2027",0)+1
+                st.session_state["contador_previa_2027"]=numero
+                previa={"assinatura":assinatura,"ret":ret,"numero":numero}
+                st.session_state["previa_2027"]=previa
+            except Exception as e:
+                st.error(f"Não foi possível conferir o destino. Nenhum lançamento foi enviado: {e}")
+        if not previa:
+            st.info("Consulte a linha da planilha para visualizar os valores antes de confirmar.")
+            return
+        ret=previa["ret"]; numero=previa["numero"]
+        st.write(f'**Aba:** {ret["aba"]}  |  **Linha:** {ret["linha"]}  |  **Célula do valor total:** B{ret["linha"]}')
+        conflitos=ret.get("conflitos",[])
+        substituir=[]
+        motivo=""
+        if conflitos:
+            st.warning("Já existem relatórios ativos com a mesma parte ou arquivo.")
+            st.dataframe(pd.DataFrame([{"Parte ativa":c["parte"],"Arquivo":c.get("arquivo",""),"Valor registrado":formatar_moeda(c["valor_total"])} for c in conflitos]),
+                         hide_index=True,use_container_width=True)
+            if usuario_logado_perfil()!="Administrador" or not ret.get("pode_substituir"):
+                st.error("Duplicidade bloqueada. A substituição exige administrador e correspondência única de parte.")
+                return
+            if not st.checkbox("Substituir os relatórios conflitantes, mantendo o histórico de auditoria",key=f"substituir_previa_{numero}"):
+                st.info("Autorize expressamente a substituição para calcular o novo total.")
+                return
+            substituir=[c["id"] for c in conflitos]
+            motivo=st.text_input("Motivo da substituição (obrigatório)",key=f"motivo_previa_{numero}")
+        else:
+            st.success("Nenhuma duplicidade identificada na consulta.")
+        try:
+            calc=montar_previa_lancamento(payloads,ret,substituir)
+        except Exception as e:
+            st.error(f"Não foi possível calcular a prévia: {e}")
+            return
+        colunas=st.columns(4 if substituir else 3)
+        colunas[0].metric("Valor atual na linha",formatar_moeda(calc["atual"]/100))
+        colunas[1].metric("Valor dos novos relatórios",formatar_moeda(calc["entrada"]/100))
+        if substituir:
+            colunas[2].metric("Valor retirado",formatar_moeda(calc["retirada"]/100))
+        colunas[-1].metric("Total previsto após lançamento",formatar_moeda(calc["projetado"]/100),
+                            delta=formatar_moeda(calc["variacao"]/100) if calc["variacao"]>=0 else "-"+formatar_moeda(-calc["variacao"]/100),
+                            delta_color="off")
+        st.markdown("**Relatórios que serão registrados**")
+        st.dataframe(tabela_previa_lancamento(calc),hide_index=True,use_container_width=True)
+        with st.expander("Quantitativos destes relatórios"):
+            campos={"plantoes":"Plantões","consultas":"Consultas / procedimentos / exames / laudos","horas":"Horas","quant_mes":"Meses","pacotes":"Pacotes","quant_dia":"Dias"}
+            st.dataframe(pd.DataFrame([{"Parte":p["parte"],**{v:p[k] for k,v in campos.items()}} for p in payloads]),hide_index=True,use_container_width=True)
+            st.caption("Quantitativos apenas dos arquivos selecionados. O total de médicos únicos e os totais acumulados são recalculados pelo Google Sheets; a fórmula do prestador é preservada.")
+        if alertas:
+            st.warning(f"{alertas} alerta(s) já revisado(s). A confirmação não corrige os dados originais.")
+        # A autorização é renovada quando a consulta ou a opção de substituição muda.
+        chave_final=f"confirmacao_final_{numero}_{int(bool(substituir))}"
+        ok=st.checkbox("Confirmo o município, a competência, as partes e os valores acima.",key=chave_final)
+        esquerda,direita=st.columns([1,2])
+        if esquerda.button("Cancelar prévia",key="cancelar_previa_2027",use_container_width=True):
+            limpar_previa_lancamento()
+            st.rerun()
+        if direita.button("Confirmar e registrar no Google Sheets",type="primary",key="registrar_final_2027",
+                          use_container_width=True,disabled=not ok or bool(substituir and not motivo.strip())):
+            # A API existente verifica novamente destino, valores e duplicidades ao gravar.
+            # Reconsultamos também antes da gravação para não aprovar uma prévia desatualizada.
+            try:
+                with st.spinner("Revalidando o destino e a situação da planilha…"):
+                    nova=chamada_2027("previsualizar",relatorios=payloads)
+                if assinatura_destino(nova)!=assinatura_destino(ret):
+                    limpar_previa_lancamento()
+                    st.warning("A situação da planilha mudou desde a sua conferência. Atualize a prévia e confirme novamente.")
+                    return
+            except Exception as e:
+                limpar_previa_lancamento()
+                st.error(f"Não foi possível revalidar o destino. O lançamento não foi enviado: {e}")
+                return
+            try:
+                with st.spinner("Registrando relatórios no Google Sheets…"):
+                    resposta=chamada_2027("lancar",relatorios=payloads,substituir=substituir,motivo=motivo)
+                st.session_state["recibo_lancamento_2027"]={
+                    "municipio":municipio,"competencia":mes,"aba":ret["aba"],"linha":resposta["linha"],
+                    "responsavel":usuario_logado_nome(),"valor_total":resposta["valor_total"],
+                    "profissionais":resposta["profissionais"],"partes":calc["linhas"],
+                    "divergencia":valor_historico_centavos(resposta["valor_total"])!=calc["projetado"] or int(resposta["linha"])!=int(ret["linha"])}
+                st.session_state.pop("analises_2027",None)
+                limpar_previa_lancamento()
+                st.rerun()
+            except Exception as e:
+                limpar_previa_lancamento()
+                st.error(f"Não foi possível confirmar a resposta do lançamento: {e}. Consulte o histórico antes de tentar novamente, pois o envio pode ter sido concluído.")
+
+
 def render_validacao():
     st.title("Validar e faturar relatórios")
+    mostrar_comprovante_lancamento()
     x,y=st.columns(2)
     municipio=x.selectbox("Município / ente",MUNICIPIOS,index=None,placeholder="Selecione a linha de destino")
     escolha=y.selectbox("Competência de faturamento", [f"{m:02d}/2027" for m in range(1,13)] + ["Outra competência (digitar manualmente)"])
@@ -3309,7 +3489,8 @@ def render_validacao():
         except Exception as e: st.error(f"{a.name}: {e}")
     if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes or not comps_servico):
         st.session_state.pop("analises_2027",None)
-        st.session_state.pop("previa_2027",None)
+        limpar_previa_lancamento()
+        st.session_state.pop("recibo_lancamento_2027",None)
         for chave in list(st.session_state):
             if chave.startswith("rev_"):
                 st.session_state.pop(chave,None)
@@ -3334,6 +3515,7 @@ def render_validacao():
     if not analises: return
     assinatura=lambda cs: [(c[2],c[3],tuple(c[4])) for c in cs]
     if not comps_servico or chave_periodo!=analises[0].get("chave_periodo") or municipio!=analises[0]["municipio"] or mes!=analises[0]["competencia"] or [c[2] for c in configs]!=[a["hash"] for a in analises] or any(c[3]!=a["parte"] or tuple(c[4])!=a["abas"] for c,a in zip(configs,analises)):
+        limpar_previa_lancamento()
         st.warning("Os dados de entrada mudaram. Analise novamente."); return
     try: base=carregar_base_medicos()
     except Exception as e: st.error(f"Base médica indisponível: {e}"); return
@@ -3394,35 +3576,9 @@ def render_validacao():
     if usuario_logado_perfil() not in ("Administrador","Lançador"):
         st.info("Seu perfil pode validar, mas não registrar relatórios."); return
     if len(payloads)!=len(analises) or not all(revisados):
+        limpar_previa_lancamento()
         st.info("Confirme a conferência de cada relatório para habilitar o envio."); return
-    st.subheader("Registrar no Google Sheets 2027")
-    if st.button("Conferir destino e duplicidades"):
-        try:
-            ret=chamada_2027("previsualizar",relatorios=payloads)
-            st.session_state["previa_2027"]={"assinatura":str([(p["hash"],p["parte"],p["municipio"],p["competencia"]) for p in payloads]),"ret":ret}
-        except Exception as e: st.error(str(e))
-    previa=st.session_state.get("previa_2027",{})
-    if previa.get("assinatura")!=str([(p["hash"],p["parte"],p["municipio"],p["competencia"]) for p in payloads]): return
-    ret=previa["ret"]; st.write(f'Planilha: {ret["aba"]}, linha {ret["linha"]} | {municipio} | {mes}')
-    st.write("Valor atual:",formatar_moeda(ret["valor_atual"]))
-    conflitos=ret.get("conflitos",[])
-    substituir=[]
-    if conflitos:
-        st.warning("Existem relatórios ativos com a mesma parte ou arquivo.")
-        st.dataframe(pd.DataFrame(conflitos),hide_index=True)
-        if usuario_logado_perfil()!="Administrador" or not ret.get("pode_substituir"):
-            st.error("Duplicidade bloqueada. A substituição exige administrador e correspondência única de parte."); return
-        if st.checkbox("Substituir as partes conflitantes, preservando auditoria"):
-            substituir=[c["id"] for c in conflitos]
-        else: return
-    motivo=st.text_input("Motivo da substituição",key="motivo_substituicao") if substituir else ""
-    if st.button("Confirmar lançamento",type="primary",disabled=bool(substituir and not motivo.strip())):
-        try:
-            chamada_2027("lancar",relatorios=payloads,substituir=substituir,motivo=motivo)
-            st.session_state.pop("analises_2027",None); st.session_state.pop("previa_2027",None)
-            st.session_state["aviso_2027"]="Lançamento registrado no Google Sheets 2027."
-            st.rerun()
-        except Exception as e: st.error(str(e))
+    render_confirmacao_lancamento(payloads,municipio,mes,alertas)
 
 # ============================================================
 # LAYOUT E PAINEL DE ACOMPANHAMENTO
