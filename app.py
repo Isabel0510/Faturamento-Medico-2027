@@ -3,6 +3,7 @@ import hashlib
 import re
 import unicodedata
 from datetime import date
+from html import escape
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from difflib import SequenceMatcher
 
@@ -16,7 +17,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.9-2027"
+VERSAO = "6.0-2027"
 PARSER_VERSION = "3.21-leitura-desconto"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -127,57 +128,60 @@ def exigir_login():
     if st.session_state.get("autenticado", False):
         return
 
-    st.title("Sistema de Faturamento Médico")
-    st.caption("SERMEP | 2027")
-    st.write(
-        "Selecione seu nome para continuar. "
-        "Essa identificação será usada no histórico dos lançamentos."
-    )
+    _, centro, _ = st.columns([1, 1.75, 1])
+    with centro:
+        with st.container(border=True):
+            st.title("Faturamento Médico")
+            st.caption("ICISMEP · SERMEP | 2027")
+            st.write(
+                "Selecione seu nome para continuar. "
+                "Essa identificação será usada no histórico dos lançamentos."
+            )
 
-    usuarios = usuarios_configurados()
+            usuarios = usuarios_configurados()
 
-    if not usuarios:
-        st.error("Nenhum usuário foi configurado nos Secrets do Streamlit.")
-        st.code(
-            '[usuarios.isabel]\n'
-            'nome = "Isabel Resende de Almeida"\n'
-            'perfil = "Administrador"'
-        )
-        st.stop()
+            if not usuarios:
+                st.error("Nenhum usuário foi configurado nos Secrets do Streamlit.")
+                st.code(
+                    '[usuarios.isabel]\n'
+                    'nome = "Isabel Resende de Almeida"\n'
+                    'perfil = "Administrador"'
+                )
+                st.stop()
 
-    nomes = sorted(
-        [
-            str(config.get("nome", usuario_id)).strip()
-            for usuario_id, config in usuarios.items()
-        ]
-    )
+            nomes = sorted(
+                [
+                    str(config.get("nome", usuario_id)).strip()
+                    for usuario_id, config in usuarios.items()
+                ]
+            )
 
-    nome_selecionado = st.selectbox(
-        "Nome",
-        ["Selecione seu nome..."] + nomes,
-        index=0,
-    )
+            nome_selecionado = st.selectbox(
+                "Nome",
+                ["Selecione seu nome..."] + nomes,
+                index=0,
+            )
 
-    continuar = st.button(
-        "Continuar",
-        type="primary",
-        use_container_width=True,
-    )
+            continuar = st.button(
+                "Continuar",
+                type="primary",
+                use_container_width=True,
+            )
 
-    if continuar:
-        if nome_selecionado == "Selecione seu nome...":
-            st.warning("Selecione seu nome para continuar.")
-        else:
-            usuario = obter_usuario_por_nome(nome_selecionado)
+            if continuar:
+                if nome_selecionado == "Selecione seu nome...":
+                    st.warning("Selecione seu nome para continuar.")
+                else:
+                    usuario = obter_usuario_por_nome(nome_selecionado)
 
-            if usuario is None:
-                st.error("Não foi possível identificar o usuário selecionado.")
-            else:
-                st.session_state["autenticado"] = True
-                st.session_state["usuario_login"] = usuario["login"]
-                st.session_state["usuario_nome"] = usuario["nome"]
-                st.session_state["usuario_perfil"] = usuario["perfil"]
-                st.rerun()
+                    if usuario is None:
+                        st.error("Não foi possível identificar o usuário selecionado.")
+                    else:
+                        st.session_state["autenticado"] = True
+                        st.session_state["usuario_login"] = usuario["login"]
+                        st.session_state["usuario_nome"] = usuario["nome"]
+                        st.session_state["usuario_perfil"] = usuario["perfil"]
+                        st.rerun()
 
     st.stop()
 
@@ -2404,6 +2408,7 @@ def mostrar_controle_partes(registros, municipio, competencia):
 
 def render_historico():
     st.title("Histórico de faturamento")
+    st.caption("Consulte os relatórios registrados, controle as partes e acompanhe os valores ativos.")
     try:
         registros = recarregar_historico()
     except Exception as e:
@@ -2420,7 +2425,8 @@ def render_historico():
     comp=y.selectbox("Competência", competencias,key="competencia_historico")
     filtrados=[r for r in registros if (mun=="Todos" or normalizar_texto(r["municipio"])==normalizar_texto(mun)) and (comp=="Todas" or r["competencia"]==comp)]
     if mun!="Todos" and comp!="Todas":
-        mostrar_controle_partes(registros,mun,comp)
+        with st.expander("Acompanhar partes 01 a 30"):
+            mostrar_controle_partes(registros,mun,comp)
     else:
         st.info("Selecione um município e uma competência específicos para visualizar o controle de partes 01 a 30.")
     st.subheader("Relatórios ativos")
@@ -2429,21 +2435,23 @@ def render_historico():
     if not filtrados: st.info("Nenhum relatório corresponde ao filtro."); return
     colunas={"competencia":"Competência","municipio":"Município","parte":"Parte / unidade","arquivo":"Arquivo","valor_total":"Valor total","responsavel":"Responsável","data":"Data"}
     df=pd.DataFrame(filtrados)
-    st.dataframe(df[list(colunas)].rename(columns=colunas),hide_index=True,use_container_width=True)
+    tabela_historico=df[list(colunas)].rename(columns=colunas).copy()
+    tabela_historico["Valor total"]=tabela_historico["Valor total"].map(formatar_moeda)
+    st.dataframe(tabela_historico,hide_index=True,use_container_width=True,height=min(520,38+35*len(tabela_historico)))
     st.download_button("Exportar histórico",df[list(colunas)].rename(columns=colunas).to_csv(index=False,sep=";").encode("utf-8-sig"),"historico_2027.csv")
     if usuario_logado_perfil()=="Administrador":
-        st.subheader("Excluir um relatório")
-        selecao=st.selectbox("Relatório ativo", filtrados, format_func=lambda r:f'{r["municipio"]} | {r["competencia"]} | {r["parte"]} | {formatar_moeda(r["valor_total"])}')
-        st.warning("A exclusão remove seus registros ativos no Google Sheets e recalcula apenas o município e a competência escolhidos.")
-        motivo=st.text_area("Motivo da exclusão",key="motivo_exclusao")
-        pronto=st.checkbox("Confirmo a exclusão deste relatório",key=f'excluir_{selecao["id"]}')
-        if st.button("Excluir e recalcular",disabled=not (motivo.strip() and pronto)):
-            try:
-                chamada_2027("excluir", id=selecao["id"], motivo=motivo)
-                st.session_state.pop("pesquisa_profissionais_2027",None)
-                st.session_state["aviso_2027"]="Relatório excluído; totais recalculados."
-                st.rerun()
-            except Exception as e: st.error(str(e))
+        with st.expander("Excluir um relatório — administrador"):
+            selecao=st.selectbox("Relatório ativo", filtrados, format_func=lambda r:f'{r["municipio"]} | {r["competencia"]} | {r["parte"]} | {formatar_moeda(r["valor_total"])}')
+            st.warning("A exclusão remove seus registros ativos no Google Sheets e recalcula apenas o município e a competência escolhidos.")
+            motivo=st.text_area("Motivo da exclusão",key="motivo_exclusao")
+            pronto=st.checkbox("Confirmo a exclusão deste relatório",key=f'excluir_{selecao["id"]}')
+            if st.button("Excluir e recalcular",disabled=not (motivo.strip() and pronto)):
+                try:
+                    chamada_2027("excluir", id=selecao["id"], motivo=motivo)
+                    st.session_state.pop("pesquisa_profissionais_2027",None)
+                    st.session_state["aviso_2027"]="Relatório excluído; totais recalculados."
+                    st.rerun()
+                except Exception as e: st.error(str(e))
 
 
 # ============================================================
@@ -2857,7 +2865,7 @@ def mostrar_central(resultados):
         st.caption(f"Exibindo {len(resultado)} de {len(ocorrencias)} ocorrências. Os filtros não alteram a validação.")
         if resultado:
             visivel=pd.DataFrame([{"Gravidade":r["Gravidade"],"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),"Informado no relatório":r.get("Informado no relatório") or "—","Referência / correção":r.get("Referência / correção") or "Conferência manual","Ocorrência":r["Tipo"],"Serviço":r.get("Serviço",""),"Observação":observacao_curta(r),"Parte":r.get("Parte",""),"Linha":r.get("Linha do Excel","")} for r in resultado])
-            st.dataframe(visivel,hide_index=True,use_container_width=True,height=min(420,38+35*len(visivel)),column_config={"Profissional":st.column_config.TextColumn(width="medium"),"CRM":st.column_config.TextColumn(width="small"),"Informado no relatório":st.column_config.TextColumn(width="medium"),"Referência / correção":st.column_config.TextColumn(width="medium"),"Observação":st.column_config.TextColumn(width="medium"),"Serviço":st.column_config.TextColumn(width="medium")})
+            st.dataframe(estilizar_situacoes_layout(visivel, ["Gravidade"]),hide_index=True,use_container_width=True,height=min(420,38+35*len(visivel)),column_config={"Profissional":st.column_config.TextColumn(width="medium"),"CRM":st.column_config.TextColumn(width="small"),"Informado no relatório":st.column_config.TextColumn(width="medium"),"Referência / correção":st.column_config.TextColumn(width="medium"),"Observação":st.column_config.TextColumn(width="medium"),"Serviço":st.column_config.TextColumn(width="medium")})
         else:
             st.info("Nenhuma ocorrência corresponde aos filtros.")
         df=pd.DataFrame(ocorrencias,columns=COLUNAS_INCONSISTENCIAS)
@@ -3100,8 +3108,8 @@ def conferir_desconto_relatorio(item,base_desc):
             "taxas":taxas,"incompleto":incompleto}
 
 
-def mostrar_resultado_desconto(item,desc):
-    with st.expander("Conferência do desconto desta parte",expanded=False):
+def mostrar_resultado_desconto(item,desc,expanded=False):
+    with st.expander("Conferência do desconto desta parte",expanded=expanded):
         c1,c2,c3=st.columns(3)
         c1.metric("Desconto no relatório",moeda_desconto(desc["informado"]) if desc["informado"] is not None else "—")
         c2.metric("Desconto esperado",moeda_desconto(desc["esperado"]) if desc["esperado"] is not None else "—")
@@ -3192,7 +3200,7 @@ def mostrar_comprovante_lancamento():
 
 
 def render_confirmacao_lancamento(payloads,municipio,mes,alertas,ocorrencias=(),base_desc=None):
-    st.subheader("Confirmação de lançamento")
+    st.subheader("3. Prévia e lançamento")
     assinatura=assinatura_lancamento(payloads,usuario_logado_nome(),usuario_logado_perfil())
     # Uma única autorização final vale apenas para os relatórios e alertas conferidos.
     revisao=json.dumps([assinatura,alertas,ocorrencias,base_desc],sort_keys=True,ensure_ascii=False,default=str)
@@ -3361,48 +3369,51 @@ def sugestao_comum(sugestoes,campo):
 
 
 def render_validacao():
-    st.title("Validar e faturar relatórios")
+    st.title("Validar e lançar relatórios")
+    st.caption("Anexe os arquivos, confira o lote e autorize o lançamento no Google Sheets.")
     mostrar_comprovante_lancamento()
-    arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,key="relatorios_validacao_2027")
-    sugestoes=[sugerir_dados_arquivo(a.name,MUNICIPIOS) for a in arquivos or []]
-    lote=hashlib.sha256(json.dumps([(a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in arquivos or []],ensure_ascii=False).encode()).hexdigest()[:24]
-    mun_sug=sugestao_comum(sugestoes,"municipio")
-    mes_sug=sugestao_comum(sugestoes,"competencia")
-    periodo_sug=sugestao_comum(sugestoes,"periodo")
-    x,y=st.columns(2)
-    municipio=x.selectbox("Município / ente",MUNICIPIOS,index=MUNICIPIOS.index(mun_sug) if mun_sug in MUNICIPIOS else None,placeholder="Selecione a linha de destino",key=f"municipio_validacao_{lote}")
-    outra="Outra competência (digitar manualmente)"
-    opcoes_mes=[f"{m:02d}/2027" for m in range(1,13)]+[outra]
-    escolha=y.selectbox("Competência de faturamento",opcoes_mes,index=opcoes_mes.index(mes_sug) if mes_sug in opcoes_mes else len(opcoes_mes)-1 if mes_sug else None,placeholder="Selecione a competência",key=f"competencia_validacao_{lote}")
-    if escolha == outra:
-        texto_mes=y.text_input("Informe mês e ano",value=mes_sug or "",placeholder="Ex.: 12/2026",key=f"competencia_manual_validacao_{lote}")
-        mes=normalizar_competencia_manual(texto_mes)
-        if not mes:
-            y.caption("Informe uma competência válida no formato MM/AAAA.")
-    else:
-        mes=escolha
-    if mun_sug or mes_sug:
-        st.caption("Sugestões pelo nome do arquivo: "+ " | ".join(v for v in [mun_sug,mes_sug] if v)+". Confira e altere se necessário.")
-    if len({s["municipio"] for s in sugestoes if s["municipio"]})>1 or len({s["competencia"] for s in sugestoes if s["competencia"]})>1:
-        st.warning("Os nomes dos arquivos sugerem municípios ou competências distintos. Separe os lotes ou confirme o destino correto.")
-    if periodo_sug and not mes_sug:
-        st.caption("Período identificado no nome do arquivo. A competência de faturamento deve ser selecionada separadamente.")
-    somente_consulta=bool(mes and not mes.endswith("/2027"))
-    if somente_consulta:
-        y.info("Competência de outro ano: validação e consulta disponíveis, sem lançamento na planilha de 2027.")
-    st.caption("A conferência de códigos e valores com as tabelas oficiais deve ser feita manualmente.")
-    configs=[]
-    for idx,a in enumerate(arquivos or []):
-        b=a.getvalue()
-        h=hashlib.sha256(b).hexdigest()
-        try:
-            abas=listar_abas_planilha_cache(b,a.name)
-            with st.expander(a.name, expanded=True):
-                parte=selecionar_parte(a.name, f"{idx}_{h}")
-                escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
-            configs.append((a.name,b,h,parte,escolhidas))
-        except Exception as e: st.error(f"{a.name}: {e}")
-    if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes):
+    with st.container(border=True):
+        st.subheader("1. Arquivos e identificação")
+        arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,key="relatorios_validacao_2027")
+        sugestoes=[sugerir_dados_arquivo(a.name,MUNICIPIOS) for a in arquivos or []]
+        lote=hashlib.sha256(json.dumps([(a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in arquivos or []],ensure_ascii=False).encode()).hexdigest()[:24]
+        mun_sug=sugestao_comum(sugestoes,"municipio")
+        mes_sug=sugestao_comum(sugestoes,"competencia")
+        periodo_sug=sugestao_comum(sugestoes,"periodo")
+        x,y=st.columns(2)
+        municipio=x.selectbox("Município / ente",MUNICIPIOS,index=MUNICIPIOS.index(mun_sug) if mun_sug in MUNICIPIOS else None,placeholder="Selecione a linha de destino",key=f"municipio_validacao_{lote}")
+        outra="Outra competência (digitar manualmente)"
+        opcoes_mes=[f"{m:02d}/2027" for m in range(1,13)]+[outra]
+        escolha=y.selectbox("Competência de faturamento",opcoes_mes,index=opcoes_mes.index(mes_sug) if mes_sug in opcoes_mes else len(opcoes_mes)-1 if mes_sug else None,placeholder="Selecione a competência",key=f"competencia_validacao_{lote}")
+        if escolha == outra:
+            texto_mes=y.text_input("Informe mês e ano",value=mes_sug or "",placeholder="Ex.: 12/2026",key=f"competencia_manual_validacao_{lote}")
+            mes=normalizar_competencia_manual(texto_mes)
+            if not mes:
+                y.caption("Informe uma competência válida no formato MM/AAAA.")
+        else:
+            mes=escolha
+        if mun_sug or mes_sug:
+            st.caption("Sugestões pelo nome do arquivo: "+ " | ".join(v for v in [mun_sug,mes_sug] if v)+". Confira e altere se necessário.")
+        if len({s["municipio"] for s in sugestoes if s["municipio"]})>1 or len({s["competencia"] for s in sugestoes if s["competencia"]})>1:
+            st.warning("Os nomes dos arquivos sugerem municípios ou competências distintos. Separe os lotes ou confirme o destino correto.")
+        if periodo_sug and not mes_sug:
+            st.caption("Período identificado no nome do arquivo. A competência de faturamento deve ser selecionada separadamente.")
+        somente_consulta=bool(mes and not mes.endswith("/2027"))
+        if somente_consulta:
+            y.info("Competência de outro ano: validação e consulta disponíveis, sem lançamento na planilha de 2027.")
+        st.caption("A conferência de códigos e valores com as tabelas oficiais deve ser feita manualmente.")
+        configs=[]
+        for idx,a in enumerate(arquivos or []):
+            b=a.getvalue()
+            h=hashlib.sha256(b).hexdigest()
+            try:
+                abas=listar_abas_planilha_cache(b,a.name)
+                with st.expander(f"Relatório {idx+1:02d} · {a.name}", expanded=True):
+                    parte=selecionar_parte(a.name, f"{idx}_{h}")
+                    escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
+                configs.append((a.name,b,h,parte,escolhidas))
+            except Exception as e: st.error(f"{a.name}: {e}")
+    if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes,use_container_width=True):
         st.session_state.pop("analises_2027",None)
         st.session_state.pop("base_desconto_2027",None)
         limpar_previa_lancamento()
@@ -3441,7 +3452,9 @@ def render_validacao():
     except Exception as erro:
         st.error(f"Não foi possível concluir a validação: {erro}")
         return
-    base_desc=mostrar_base_desconto(municipio,mes)
+    st.subheader("2. Conferência do lote")
+    with st.container(border=True):
+        base_desc=mostrar_base_desconto(municipio,mes)
     for a,c in zip(analises,conferencias):
         try:
             desc=conferir_desconto_relatorio(a,base_desc)
@@ -3449,43 +3462,75 @@ def render_validacao():
             c["ocorrencias"].extend(desc["ocorrencias"])
         except Exception:
             c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Desconto não conferido","Arquivo":a["arquivo"],"Parte":a["parte"],"Profissional":"","CRM":"","Informado no relatório":"—","Referência / correção":"Conferência manual","Observação curta":"Não foi possível concluir a leitura dos descontos.","Detalhe":"Não foi possível concluir a leitura dos descontos.","Ação recomendada":"Confira o desconto no relatório original."})
-    criticos,alertas=mostrar_central(conferencias)
-    st.subheader("Conferência e valores por relatório")
-    payloads=[]
-    for a,conf in zip(analises,conferencias):
-        with st.container(border=True):
-            resumo=conf["resumo"]
-            st.markdown(f'**{a["parte"]} — {a["arquivo"]}**')
-            cols=st.columns(3)
-            cols[0].metric("Valor bruto",formatar_moeda(resumo["Valor total"]))
-            cols[1].metric("Médicos no relatório",resumo["Profissionais"])
-            cols[2].metric("Plantões",formatar_numero(resumo["Plantoes"],2))
-            erros_item=sum(x["Gravidade"]=="Crítico" for x in conf["ocorrencias"])
-            alertas_item=sum(x["Gravidade"]=="Atenção" for x in conf["ocorrencias"])
-            if erros_item:
-                st.error(f"Bloqueado: {erros_item} ocorrência(s) crítica(s).")
-            elif alertas_item:
-                st.warning(f"{alertas_item} alerta(s) de atenção; conferência necessária.")
-            else:
-                st.success("Sem inconsistências nas verificações realizadas.")
-            if a.get("atividades") is not None and not a["atividades"].empty:
-                with st.expander("Serviços e quantitativos do relatório",expanded=False):
+    with st.container(border=True):
+        criticos,alertas=mostrar_central(conferencias)
+    st.subheader("Resumo dos relatórios analisados")
+    payloads = []
+    resumo_lote = []
+    for a, conf in zip(analises, conferencias):
+        resumo = conf["resumo"]
+        erros_item = sum(x["Gravidade"] == "Crítico" for x in conf["ocorrencias"])
+        alertas_item = sum(x["Gravidade"] == "Atenção" for x in conf["ocorrencias"])
+        situacao = "Bloqueado" if erros_item else ("A conferir" if alertas_item else "Sem inconsistências")
+        desc = conf.get("desconto")
+        situacao_desc = (
+            "Não conferido" if not desc else
+            "Parcial" if desc["incompleto"] else
+            "A conferir" if desc["ocorrencias"] else "Coerente"
+        )
+        resumo_lote.append({
+            "Parte": a["parte"],
+            "Valor bruto": formatar_moeda(resumo["Valor total"]),
+            "Desconto informado": moeda_desconto(desc["informado"]) if desc and desc["informado"] is not None else "—",
+            "Desconto esperado": moeda_desconto(desc["esperado"]) if desc and desc["esperado"] is not None else "—",
+            "Desconto": situacao_desc,
+            "Situação": situacao,
+            "Críticos": erros_item,
+            "Alertas": alertas_item,
+            "Médicos": resumo["Profissionais"],
+            "Plantões": formatar_numero(resumo["Plantoes"], 2),
+            "Arquivo": a["arquivo"]
+        })
+        # Preparação e bloqueios mantidos: o filtro de detalhes não interfere no lote.
+        if criticos or somente_consulta:
+            continue
+        try:
+            p = preparar_lancamento(a, a["parte"])
+            payloads.append(p)
+        except Exception as e:
+            st.error(str(e))
+    with st.container(border=True):
+        st.dataframe(estilizar_situacoes_layout(pd.DataFrame(resumo_lote), ["Situação", "Desconto"]),
+                     hide_index=True, use_container_width=True, height=min(430, 38 + 35 * len(resumo_lote)),
+                     column_config={"Arquivo": st.column_config.TextColumn(width="large"),
+                                    "Situação": st.column_config.TextColumn(width="medium")})
+        detalhe = st.selectbox("Detalhar relatório (opcional)", ["Nenhum"] + list(range(len(analises))),
+                               format_func=lambda i: "Selecione um relatório" if i == "Nenhum" else
+                               f'{analises[i]["parte"]} — {analises[i]["arquivo"]}',
+                               key=f"detalhe_layout_{lote}")
+        if detalhe != "Nenhum":
+            a, conf = analises[detalhe], conferencias[detalhe]
+            modo = st.radio("O que deseja consultar?", ["Serviços e quantitativos", "Desconto", "Produção e diagnóstico"],
+                            horizontal=True, key=f"tipo_detalhe_layout_{a['hash']}")
+            if modo == "Serviços e quantitativos":
+                if a.get("atividades") is not None and not a["atividades"].empty:
                     mostrar_servicos_relatorio(a)
-            if conf.get("desconto"):
-                mostrar_resultado_desconto(a,conf["desconto"])
-            with st.expander("Produção, atividades e diagnóstico"):
-                mostrar_analise(a["dados"],a["atividades"],a["diagnostico"])
-            if criticos or somente_consulta:
-                continue
-            try:
-                p=preparar_lancamento(a,a["parte"])
-                payloads.append(p)
-            except Exception as e: st.error(str(e))
+                else:
+                    st.info("Nenhuma atividade detalhada foi identificada.")
+            elif modo == "Desconto":
+                if conf.get("desconto"):
+                    mostrar_resultado_desconto(a, conf["desconto"], expanded=True)
+                else:
+                    st.info("A conferência de desconto não pôde ser concluída. Verifique a Central de Inconsistências.")
+            else:
+                mostrar_analise(a["dados"], a["atividades"], a["diagnostico"])
     if somente_consulta:
+        st.subheader("3. Lançamento")
         st.session_state.pop("previa_2027",None)
         st.info("Validação concluída em modo consulta. O lançamento está indisponível para competências fora de 2027.")
         return
     if criticos:
+        st.subheader("3. Lançamento")
         st.session_state.pop("previa_2027",None)
         st.info("Nenhum relatório do lote será enviado enquanto houver erros críticos.")
         return
@@ -3769,7 +3814,7 @@ def render_conferencia_crm_rapida():
     if filtrado.empty:
         st.info("Nenhum cadastro encontrado para os filtros selecionados.")
     else:
-        st.dataframe(filtrado, hide_index=True, use_container_width=True,
+        st.dataframe(estilizar_situacoes_layout(filtrado, ["Situação"]), hide_index=True, use_container_width=True,
                      height=min(550, 38 + 35 * len(filtrado)),
                      column_config={
                          "Situação": st.column_config.TextColumn(width="medium"),
@@ -3791,65 +3836,256 @@ def render_conferencia_crm_rapida():
 def aplicar_layout():
     st.markdown("""
 <style>
-    .stApp { background-color: #F4F7FA; color: #17324A; }
-    [data-testid="stMainBlockContainer"], .block-container {
-        max-width: 1440px;
-        padding-top: 2.7rem;
-        padding-bottom: 3rem;
+    :root {
+        --fm-bg: #f3f6fa;
+        --fm-surface: #ffffff;
+        --fm-ink: #142d40;
+        --fm-muted: #4e6274;
+        --fm-border: #dce4ec;
+        --fm-primary: #0e756d;
+        --fm-primary-hover: #095e57;
+        --fm-navy: #112c41;
     }
-    [data-testid="stHeader"] { background-color: #F4F7FA; }
-    [data-testid="stSidebar"] { background-color: #102D43; }
+    .stApp {
+        background: var(--fm-bg);
+        color: var(--fm-ink);
+    }
+    [data-testid="stHeader"] {
+        background: var(--fm-bg);
+    }
+    [data-testid="stMainBlockContainer"], .block-container {
+        max-width: 1460px;
+        padding: 2.1rem 2.6rem 3.2rem;
+    }
+    [data-testid="stMain"] h1 {
+        color: var(--fm-ink);
+        font-size: clamp(1.8rem, 2.4vw, 2.5rem);
+        font-weight: 760;
+        letter-spacing: -.045em;
+        line-height: 1.16;
+        margin-bottom: .2rem;
+    }
+    [data-testid="stMain"] h2, [data-testid="stMain"] h3 {
+        color: var(--fm-ink);
+        font-weight: 680;
+        letter-spacing: -.026em;
+        line-height: 1.3;
+    }
+    [data-testid="stMain"] h2 { font-size: 1.48rem; }
+    [data-testid="stMain"] h3 { font-size: 1.2rem; }
+    [data-testid="stMain"] [data-testid="stCaptionContainer"] {
+        color: var(--fm-muted);
+    }
+    [data-testid="stMain"] [data-testid="stWidgetLabel"] p {
+        font-weight: 610;
+        color: var(--fm-ink);
+        font-size: .9rem;
+    }
+    [data-testid="stSidebar"] {
+        background: var(--fm-navy);
+        border-right: 1px solid #203e52;
+    }
+    [data-testid="stSidebar"] [data-testid="stSidebarContent"] {
+        padding-top: .1rem;
+    }
     [data-testid="stSidebar"] h1, [data-testid="stSidebar"] h2,
     [data-testid="stSidebar"] h3, [data-testid="stSidebar"] p,
-    [data-testid="stSidebar"] label { color: #E4EDF4 !important; }
-    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
-        color: #B6C8D6 !important;
+    [data-testid="stSidebar"] label {
+        color: #e8f1f8 !important;
     }
-    [data-testid="stSidebar"] [role="radiogroup"] { gap: .5rem; }
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+        color: #c1d1dc !important;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] { gap: .32rem; }
     [data-testid="stSidebar"] [role="radiogroup"] label {
-        padding: .5rem .55rem; border-radius: 8px;
+        min-height: 44px;
+        padding: .5rem .65rem;
+        border-radius: 8px;
+        border-left: 3px solid transparent;
+        transition: background-color .15s ease;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] label:hover {
+        background: #1e4056;
     }
     [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
-        background: #23526A;
+        background: #24495e;
+        border-left-color: #59d7c2;
+        font-weight: 650;
     }
-    [data-testid="stSidebar"] button { border-radius: 8px; }
-    [data-testid="stMain"] h1 { font-size: clamp(1.75rem, 2.5vw, 2.35rem); letter-spacing: -.035em; color: #142F46; }
-    [data-testid="stMain"] h2, [data-testid="stMain"] h3 { color: #18364D; letter-spacing: -.02em; }
+    [data-testid="stSidebar"] button {
+        color: #e8f1f8;
+        background: #1a374c;
+        border: 1px solid #426075;
+        border-radius: 8px;
+    }
+    [data-testid="stSidebar"] button:hover,
+    [data-testid="stSidebar"] button:focus-visible {
+        color: white;
+        background: #2c4d61;
+        border-color: #77b4c4;
+    }
+    .brand {
+        padding: .65rem .15rem 1rem;
+        border-bottom: 1px solid #395568;
+        margin-bottom: .8rem;
+    }
+    .brand-title {
+        color: #fff; font-size: 1.25rem; font-weight: 740;
+        letter-spacing: -.035em; line-height: 1.2;
+    }
+    .brand-subtitle {
+        color: #bed0dc; font-size: .8rem; margin-top: .42rem;
+        letter-spacing: .025em;
+    }
+    .user-card {
+        background: #1a394f;
+        border: 1px solid #355368;
+        border-radius: 10px;
+        padding: .8rem .9rem;
+        margin: .15rem 0 .7rem;
+        overflow-wrap: anywhere;
+    }
+    .user-name { color: #fff; font-size: .92rem; font-weight: 650; }
+    .user-role { color: #b9ccd9; font-size: .8rem; margin-top: .2rem; }
     [data-testid="stMetric"] {
-        background: #FFFFFF;
-        border: 1px solid #DCE6ED;
-        border-radius: 14px;
-        padding: 1.05rem 1.15rem;
+        background: var(--fm-surface);
+        border: 1px solid var(--fm-border);
+        border-radius: 12px;
+        padding: 1rem 1.15rem;
         min-width: 0;
-        box-shadow: 0 2px 6px rgba(16,45,67,.04);
+        min-height: 105px;
+        box-shadow: 0 2px 5px rgba(20,45,64,.035);
         border-top: 3px solid #148477;
     }
-    [data-testid="stMetricLabel"] p { color: #4D6071; font-size: .86rem; }
-    [data-testid="stMetricValue"] { color: #17364B; font-size: clamp(1.3rem, 2.3vw, 2rem); font-weight: 680; }
+    [data-testid="stMetricLabel"] p {
+        color: var(--fm-muted); font-size: .87rem; font-weight: 570;
+    }
+    [data-testid="stMetricValue"] {
+        color: var(--fm-ink);
+        font-size: clamp(1.25rem, 1.85vw, 1.85rem);
+        font-weight: 720;
+        letter-spacing: -.035em;
+        font-variant-numeric: tabular-nums;
+    }
     [data-testid="stMetricValue"] > div { white-space: normal; overflow-wrap: anywhere; }
+    [data-testid="stVerticalBlockBorderWrapper"],
+    [data-testid="stVerticalBlock"] > [data-testid="stContainer"] {
+        border-radius: 12px;
+    }
     [data-testid="stVerticalBlockBorderWrapper"] {
-        background: #FFFFFF;
-        border-radius: 14px;
+        background: var(--fm-surface);
     }
-    [data-testid="stDataFrame"] { border-radius: 9px; overflow: hidden; }
-    [data-testid="stExpander"] details { background: #FFFFFF; border-radius: 10px; }
+    [data-testid="stFileUploaderDropzone"] {
+        background: #eef5f7;
+        border: 1px dashed #9bb9c2;
+        border-radius: 10px;
+        padding: 1.25rem;
+    }
+    [data-testid="stFileUploaderDropzone"]:hover { border-color: #148477; }
+    [data-testid="stExpander"] details {
+        background: var(--fm-surface);
+        border: 1px solid var(--fm-border);
+        border-radius: 10px;
+    }
+    [data-testid="stExpander"] summary { font-weight: 580; }
+    [data-testid="stDataFrame"] {
+        border-radius: 9px;
+        overflow: hidden;
+        border: 1px solid var(--fm-border);
+    }
+    [data-testid="stMain"] input,
+    [data-testid="stMain"] textarea {
+        font-size: .95rem;
+    }
+    [data-testid="stMain"] [data-baseweb="input"],
+    [data-testid="stMain"] [data-baseweb="select"] > div,
+    [data-testid="stMain"] [data-baseweb="textarea"] {
+        border-radius: 8px;
+    }
+    [data-testid="stMain"] [data-baseweb="input"]:focus-within,
+    [data-testid="stMain"] [data-baseweb="select"] > div:focus-within,
+    [data-testid="stMain"] [data-baseweb="textarea"]:focus-within {
+        border-color: #0e756d;
+    }
+    .stButton button, .stDownloadButton button {
+        border-radius: 8px;
+        min-height: 42px;
+        font-weight: 610;
+    }
     .stButton button[kind="primary"] {
-        background: #147A71; border-color: #147A71; color: #FFFFFF;
-        font-weight: 600; border-radius: 8px;
+        background: var(--fm-primary);
+        color: #fff;
+        border: 1px solid var(--fm-primary);
     }
-    .stButton button[kind="primary"]:hover { background: #0F675F; border-color: #0F675F; }
-    .stButton button[kind="primary"]:disabled { opacity: .52; }
-    .stButton button, .stDownloadButton button { border-radius: 8px; }
-    .brand { border-bottom: 1px solid #335066; margin-bottom: .8rem; padding: .15rem 0 1rem; }
-    .brand-title { color: #FFF; font-size: 1.25rem; font-weight: 700; letter-spacing: -.02rem; }
-    .brand-subtitle { color: #B6C8D6; font-size: .82rem; margin-top: .25rem; }
-    .dashboard-caption { color: #526778; font-size: .93rem; margin-top: -.3rem; }
-    @media (max-width: 768px) {
-        .block-container { padding: 1.4rem 1rem 2rem; }
-        [data-testid="stMetric"] { padding: .8rem; }
+    .stButton button[kind="primary"]:hover {
+        background: var(--fm-primary-hover);
+        border-color: var(--fm-primary-hover);
+    }
+    .stButton button[kind="primary"]:disabled {
+        background: #d6e3e2;
+        border-color: #c2d1d0;
+        color: #4b6462;
+        opacity: 1;
+    }
+    button:focus-visible { outline: 2px solid #1a9486; outline-offset: 2px; }
+    [data-testid="stMain"] hr { border-color: var(--fm-border); }
+    @media (max-width: 900px) {
+        [data-testid="stMainBlockContainer"], .block-container { padding: 1.65rem 1.25rem 2.5rem; }
+        [data-testid="stMetric"] { padding: .85rem; min-height: 92px; }
+        [data-testid="stMetricValue"] { font-size: 1.3rem; }
+    }
+    @media (max-width: 540px) {
+        [data-testid="stMainBlockContainer"], .block-container { padding: 1.4rem .85rem 2rem; }
+        [data-testid="stFileUploaderDropzone"] { padding: .75rem; }
+        [data-testid="stMain"] h1 { font-size: 1.75rem; }
     }
 </style>
 """, unsafe_allow_html=True)
+
+
+def cor_situacao_layout(valor):
+    """Cores de leitura para situações; o texto permanece como informação principal."""
+    valor = str(valor)
+    if valor in ("Coincidente na base", "Correto", "Sem inconsistências", "Coerente", "Lançado"):
+        return "background-color: #e5f4ec; color: #185c40; font-weight: 600;"
+    if valor in ("Crítico", "Bloqueado", "CRM inválido", "CRM ausente", "Nome ausente", "Nome e CRM em conflito"):
+        return "background-color: #fce8e8; color: #8b2525; font-weight: 600;"
+    if valor in ("Atenção", "A conferir", "Parcial", "Não conferido", "Nome divergente para CRM",
+                 "CRM divergente para nome", "Não localizado na base"):
+        return "background-color: #fff0d7; color: #784a00; font-weight: 600;"
+    return ""
+
+
+def estilizar_situacoes_layout(df, colunas):
+    """Mantém a tabela convencional se a versão do pandas não oferecer Styler."""
+    try:
+        estilo = df.style
+        return (estilo.map(cor_situacao_layout, subset=colunas) if hasattr(estilo, "map")
+                else estilo.applymap(cor_situacao_layout, subset=colunas))
+    except (ImportError, AttributeError):
+        return df
+
+
+def ir_para_pagina_layout(pagina):
+    # Callback de botão: a mudança ocorre antes da próxima execução do menu.
+    st.session_state["menu_principal_2027"] = pagina
+
+
+def atalhos_painel_layout():
+    esquerda, direita = st.columns(2)
+    with esquerda:
+        with st.container(border=True):
+            st.markdown("**Conferência rápida**")
+            st.caption("Identifique nomes e CRMs sem informar dados do faturamento.")
+            st.button("Conferir nomes e CRMs", use_container_width=True, key="atalho_crm_layout",
+                      on_click=ir_para_pagina_layout, args=("Conferência rápida de CRM",))
+    with direita:
+        with st.container(border=True):
+            st.markdown("**Validação e lançamento**")
+            st.caption("Confira as partes, os descontos e os valores antes de registrar.")
+            st.button("Validar e lançar relatórios", type="primary", use_container_width=True,
+                      key="atalho_lancamento_layout", on_click=ir_para_pagina_layout,
+                      args=("Validar relatórios",))
 
 
 def dados_painel(registros, competencia="Todas as competências"):
@@ -3910,60 +4146,91 @@ def grafico_municipios(agrupado):
 
 def render_painel():
     st.title("Painel de faturamento")
-    st.markdown('<p class="dashboard-caption">Acompanhamento dos relatórios ativos e dos valores registrados em 2027.</p>',unsafe_allow_html=True)
+    st.caption("Acompanhe os relatórios ativos e o faturamento bruto registrado em 2027.")
+    atalhos_painel_layout()
     try:
-        registros=recarregar_historico()
-        if not isinstance(registros,list):
+        registros = recarregar_historico()
+        if not isinstance(registros, list):
             raise ValueError("O histórico retornou em formato inesperado.")
     except Exception as erro:
         st.error("Não foi possível consultar os dados do faturamento. Nenhum valor será exibido até restabelecer a conexão.")
-        with st.expander("Detalhes da conexão"): st.write(str(erro))
-        if st.button("Tentar novamente"): st.rerun()
+        with st.expander("Detalhes da conexão"):
+            st.write(str(erro))
+        if st.button("Tentar novamente"):
+            st.rerun()
         return
-    meses=["Todas as competências"]+[f"{m:02d}/2027" for m in range(1,13)]
-    f,refresh=st.columns([3,1])
-    competencia=f.selectbox("Competência",meses,key="competencia_painel")
+
+    st.subheader("Resumo financeiro")
+    meses = ["Todas as competências"] + [f"{m:02d}/2027" for m in range(1, 13)]
+    f, refresh = st.columns([3, 1])
+    competencia = f.selectbox("Competência", meses, key="competencia_painel")
     with refresh:
         st.write("")
-        st.button("Atualizar painel",use_container_width=True,key="atualizar_painel")
+        st.button("Atualizar painel", use_container_width=True, key="atualizar_painel")
     try:
-        dados,agrupado,total=dados_painel(registros,competencia)
+        dados, agrupado, total = dados_painel(registros, competencia)
     except ValueError as erro:
-        st.error(str(erro)); return
-    c1,c2,c3=st.columns([1,1.55,1])
-    c1.metric("Relatórios ativos",formatar_numero(len(dados)))
-    c2.metric("Valor total registrado",formatar_moeda(total))
-    c3.metric("Municípios / entes com lançamento",formatar_numero(len(agrupado)))
+        st.error(str(erro))
+        return
+    c1, c2, c3 = st.columns([1.5, 1, 1])
+    c1.metric("Valor total registrado", formatar_moeda(total))
+    c2.metric("Relatórios ativos", formatar_numero(len(dados)))
+    c3.metric("Municípios / entes", formatar_numero(len(agrupado)))
     st.caption("Valores brutos dos relatórios ativos, sem os registros excluídos ou substituídos.")
-    with st.container(border=True):
-        st.subheader("Faturamento por município / ente")
-        st.caption("Comparação dos valores registrados na competência selecionada, em ordem decrescente.")
-        if agrupado.empty:
-            st.info("Ainda não há relatórios ativos para a competência selecionada.")
-        else:
-            grafico_municipios(agrupado)
-            with st.expander("Consultar valores por município / ente"):
-                tabela=agrupado[["Município / ente","Valor em reais","Relatórios"]].rename(columns={"Valor em reais":"Valor total"})
-                st.dataframe(tabela,hide_index=True,use_container_width=True)
-                st.download_button("Exportar valores por município (CSV)",
-                    tabela.to_csv(index=False,sep=";").encode("utf-8-sig"),"faturamento_por_municipio.csv")
-    if not dados.empty:
+
+    if agrupado.empty:
+        st.info("Ainda não há relatórios ativos para a competência selecionada.")
+        return
+    esquerda, direita = st.columns([1.55, 1])
+    with esquerda:
         with st.container(border=True):
-            st.subheader("Últimos relatórios registrados")
-            recentes=dados.sort_values("data",ascending=False).head(10).copy()
-            recentes["valor_total"]=recentes["valor_total"].map(formatar_moeda)
-            st.dataframe(recentes[["competencia","municipio","parte","valor_total"]].rename(columns={
-                "competencia":"Competência","municipio":"Município / ente","parte":"Parte / unidade","valor_total":"Valor total"}),
-                hide_index=True,use_container_width=True)
+            st.subheader("Faturamento por município")
+            limite = st.selectbox("Mostrar no gráfico", ["10 maiores", "20 maiores", "Todos"],
+                                 key="limite_grafico_painel")
+            visivel = agrupado.head(10 if limite == "10 maiores" else 20) if limite != "Todos" else agrupado
+            grafico_municipios(visivel)
+            if len(visivel) < len(agrupado):
+                st.caption(f"Gráfico: {len(visivel)} de {len(agrupado)} municípios / entes. Os totais do painel incluem todos.")
+    with direita:
+        with st.container(border=True):
+            st.subheader("Últimos lançamentos")
+            recentes = dados.sort_values("data", ascending=False).head(10).copy()
+            recentes["valor_total"] = recentes["valor_total"].map(formatar_moeda)
+            st.dataframe(recentes[["municipio", "competencia", "parte", "valor_total"]].rename(columns={
+                "competencia": "Competência", "municipio": "Município / ente",
+                "parte": "Parte / unidade", "valor_total": "Valor total"}),
+                hide_index=True, use_container_width=True, height=min(395, 38 + 35 * len(recentes)),
+                column_config={"Município / ente": st.column_config.TextColumn(width="medium"),
+                               "Valor total": st.column_config.TextColumn(width="medium")})
+            st.button("Abrir histórico completo", key="atalho_historico_layout", use_container_width=True,
+                      on_click=ir_para_pagina_layout, args=("Histórico",))
+    with st.expander("Todos os valores por município / ente"):
+        tabela = agrupado[["Município / ente", "Valor em reais", "Relatórios"]].rename(columns={"Valor em reais": "Valor total"})
+        st.dataframe(tabela, hide_index=True, use_container_width=True, height=min(500, 38 + 35 * len(tabela)))
+        st.download_button("Exportar valores por município (CSV)",
+                           tabela.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                           "faturamento_por_municipio.csv")
 
 
 aplicar_layout()
 exigir_login()
 st.sidebar.markdown('<div class="brand"><div class="brand-title">Faturamento Médico</div><div class="brand-subtitle">ICISMEP · SERMEP | 2027</div></div>',unsafe_allow_html=True)
-st.sidebar.caption(f'{usuario_logado_nome()} · {usuario_logado_perfil()}')
-menu=st.sidebar.radio("Navegação",["Painel inicial","Conferência rápida de CRM","Validar relatórios","Histórico","Base cadastral","Pesquisa de profissionais"])
+st.sidebar.markdown(
+    '<div class="user-card"><div class="user-name">' + escape(usuario_logado_nome()) +
+    '</div><div class="user-role">' + escape(usuario_logado_perfil()) + '</div></div>',
+    unsafe_allow_html=True)
+rotulos_menu = {
+    "Painel inicial": "Painel inicial",
+    "Conferência rápida de CRM": "Conferência rápida de CRM",
+    "Validar relatórios": "Validar e lançar relatórios",
+    "Histórico": "Histórico de lançamentos",
+    "Pesquisa de profissionais": "Pesquisa de profissionais",
+    "Base cadastral": "Base cadastral",
+}
+menu=st.sidebar.radio("Navegação", list(rotulos_menu), format_func=rotulos_menu.get,
+                      key="menu_principal_2027", label_visibility="collapsed")
 st.sidebar.divider()
-if st.sidebar.button("Sair",use_container_width=True): fazer_logout()
+if st.sidebar.button("Sair",use_container_width=True,key="sair_layout"): fazer_logout()
 st.sidebar.caption(f"Versão {VERSAO}")
 if aviso:=st.session_state.pop("aviso_2027",None): st.success(aviso)
 if menu=="Painel inicial": render_painel()
@@ -3973,12 +4240,13 @@ elif menu=="Histórico": render_historico()
 elif menu=="Pesquisa de profissionais": render_pesquisa_medicos()
 else:
     st.title("Base cadastral")
-    st.caption("Base interna de referência. Não é consulta oficial ao CRM.")
+    st.caption("Consulte os profissionais da base interna utilizada nas conferências de nome e CRM.")
     try:
         b=carregar_base_medicos()
         st.metric("Registros",len(b))
-        q=st.text_input("Buscar nome ou CRM")
+        q=st.text_input("Buscar nome ou CRM",placeholder="Nome completo, parte do nome ou CRM")
         if q.strip():
             resp=b[b["nome_chave"].str.contains(normalizar_texto(q),regex=False)|b["CRM"].str.contains(q,regex=False)]
-            st.dataframe(resp.drop(columns=["nome_chave","crm_chave"]),hide_index=True,use_container_width=True)
+            st.caption(f"{len(resp)} registro(s) encontrado(s).")
+            st.dataframe(resp.drop(columns=["nome_chave","crm_chave"]),hide_index=True,use_container_width=True,height=min(530,38+35*len(resp)))
     except Exception as e: st.error(str(e))
