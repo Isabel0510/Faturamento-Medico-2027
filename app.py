@@ -17,8 +17,8 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "6.0-2027"
-PARSER_VERSION = "3.21-leitura-desconto"
+VERSAO = "6.1-2027"
+PARSER_VERSION = "3.22-crm-alerta"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
 
@@ -234,12 +234,12 @@ def chave_profissional(nome, crm):
     Identificador interno do profissional.
 
     - Se houver CRM válido, usa somente os dígitos do CRM.
-    - Se o CRM estiver vazio, usa o nome normalizado como chave alternativa.
+    - Se o CRM estiver vazio ou inválido, usa o nome normalizado como chave provisória.
       Assim profissionais sem CRM não são descartados nem agrupados todos
       em uma única chave vazia.
     """
     crm_id = chave_crm(crm)
-    if crm_id:
+    if crm_valido(crm):
         uf = re.search(r"\b(AC|AL|AP|AM|BA|CE|DF|ES|GO|MA|MT|MS|MG|PA|PB|PR|PE|PI|RJ|RN|RS|RO|RR|SC|SP|SE|TO)\b", limpar_crm(crm).upper())
         return f"{uf.group(1)}:{crm_id}" if uf else crm_id
 
@@ -267,14 +267,8 @@ def profissional_valido(nome, crm):
     if any(nome_n.startswith(normalizar_texto(x)) for x in invalidos):
         return False
 
-    crm_limpo = limpar_crm(crm)
-
-    # CRM preenchido continua precisando ser válido.
-    if crm_limpo:
-        return crm_valido(crm)
-
-    # CRM vazio não elimina o profissional. A existência de produção/valor
-    # será confirmada posteriormente antes de o lançamento ser incluído.
+    # A divergência de CRM é um alerta. O leitor exige evidência de
+    # produção ou valor quando o número estiver vazio ou inválido.
     return True
 
 # ============================================================
@@ -892,12 +886,14 @@ def ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, nome_aba):
             if not profissional_valido(nome, crm):
                 continue
 
-            # REGRA DE SEGURANÇA PARA CRM VAZIO:
-            # aceita o profissional sem CRM somente quando a própria linha
-            # (ou a linha de clínica associada) possui produção quantitativa real.
-            # Isso impede que rodapés como "DESCONTO 2%" ou retenções sejam
-            # interpretados como profissionais apenas porque possuem valor financeiro.
-            if not limpar_crm(crm):
+            # CRM ausente ou inválido não elimina produção reconhecida.
+            # Ainda exige evidência real para não transformar rodapés em médicos.
+            if not crm_valido(crm):
+                nome_n = normalizar_texto(nome)
+                if any(nome_n == r or nome_n.startswith(r + " ") for r in
+                       ("assinatura", "carimbo", "observacao", "observacoes", "responsavel",
+                        "secretaria", "secretario", "coordenador", "prefeito", "diretor")):
+                    continue
                 linha_teste = localizar_linha_producao_associada(
                     planilha, numero_linha, coluna_profissional, colunas_prod
                 )
@@ -917,7 +913,15 @@ def ler_profissionais_da_aba(arquivo_bytes, nome_arquivo, nome_aba):
                     tem_producao_sem_crm = abs(quantidade_generica_teste) > 0
 
                 if not tem_producao_sem_crm:
-                    continue
+                    # Alguns modelos trazem apenas valor total por profissional.
+                    # Exige coluna monetária explícita, não um número isolado.
+                    tem_valor_sem_crm = any(
+                        colunas_gen[campo] is not None and
+                        abs(ler_valor_monetario(planilha, linha_teste, colunas_gen[campo])) > 0
+                        for campo in ("valor_bruto", "valor_final")
+                    )
+                    if not tem_valor_sem_crm:
+                        continue
 
             producao = {k: 0.0 for k in ["Plantoes", "Consultas", "Procedimentos", "Exames", "Interconsultas", "Pacotes", "Horas", "Meses", "Dias"]}
 
@@ -2221,9 +2225,11 @@ def preparar_lancamento(item, parte):
     if not medicos:
         raise ValueError("Nenhum médico com produção válida.")
     for m in medicos:
-        if not crm_valido(m["crm"]):
-            raise ValueError("Existe CRM ausente ou inválido. Corrija o relatório antes de registrar, para garantir a contagem única.")
+        # Preserva o CRM tal como foi informado. A chave pelo nome é
+        # provisória quando não há número utilizável, não uma correção de cadastro.
         m["crm_id"] = chave_profissional(m["profissional"], m["crm"])
+        if not m["crm_id"] or not m["profissional"].strip():
+            raise ValueError("Não foi possível identificar um profissional no relatório.")
     return {"arquivo":item["arquivo"], "hash":item["hash"],
             "municipio":item["municipio"], "competencia":item["competencia"],
             "parte":parte.strip(), "medicos":medicos,
@@ -2676,14 +2682,14 @@ def conferir_inconsistencias(item, base):
         nome, crm = r["Nome no relatório"], r["CRM no relatório"]
         referencia = r["Referência / sugestão"]
         if not crm_valido(crm):
-            registrar("Crítico", "CRM ausente ou inválido",
+            registrar("Prioritário", "CRM ausente ou inválido",
                       f"CRM informado: {crm or 'não preenchido'}.",
-                      "Corrija o CRM no relatório original e envie novamente.", r,
+                      "Confira o CRM no relatório original. A identificação pelo nome é provisória.", r,
                       informado=crm or "Não preenchido",
                       referencia=referencia_cadastro(crms_por_nome.get(normalizar_texto(nome),set())),
                       observacao="CRM inválido; confirme o cadastro.")
         elif situacao == "CRM divergente para nome":
-            registrar("Crítico", "CRM divergente",
+            registrar("Prioritário", "CRM divergente",
                       f"O nome consta na base com outro CRM ({referencia}).",
                       "Confirme a identificação do médico e corrija o relatório ou a base autorizada.", r,
                       informado=crm or "Não preenchido",
@@ -2691,7 +2697,7 @@ def conferir_inconsistencias(item, base):
                       observacao="CRM cadastrado para este nome.")
         elif situacao == "Nome divergente para CRM":
             if normalizar_texto(nome) in nomes_base:
-                registrar("Crítico", "CRM associado a outro nome",
+                registrar("Prioritário", "CRM associado a outro nome",
                           f"O CRM consta na base para {referencia}; o nome informado também está cadastrado.",
                           "Verifique a associação do CRM ao profissional e corrija a origem.", r,
                           informado=f"{nome} · CRM {crm}",
@@ -2730,13 +2736,13 @@ def conferir_inconsistencias(item, base):
     informado = moeda_decimal(resumo["Valor bruto relatório"])
     valor_lancamento = moeda_decimal(resumo["Valor total"])
     if valor_lancamento <= 0:
-        registrar("Crítico","Valor total não positivo",
+        registrar("Prioritário","Valor total não positivo",
                   f"Valor identificado: {formatar_moeda(valor_lancamento)}.",
-                  "Verifique a planilha e a origem do valor; o sistema não registra valor total zero ou negativo.",
-                  informado=formatar_moeda(valor_lancamento),referencia="Não determinável",observacao="Valor total deve ser positivo.")
+                  "Confira a origem do valor. A integração pode recusar valores negativos.",
+                  informado=formatar_moeda(valor_lancamento),referencia="Não determinável",observacao="Valor total zero ou negativo; confira o relatório.")
 
     # A verificação matemática é independente do total bruto da atividade.
-    # Divergências só bloqueiam se os componentes forem comparáveis.
+    # Divergências são alertas; só compara componentes compatíveis.
     bruto_calculado = Decimal("0")
     bruto_por_atividade = Decimal("0")
     cobertura = atividades is not None and not atividades.empty
@@ -2766,7 +2772,7 @@ def conferir_inconsistencias(item, base):
             bruto_calculado += calculado
             bruto_por_atividade += calculado.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
             if bruto > 0 and abs(bruto-calculado.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)) > Decimal(".02"):
-                registrar("Crítico","Cálculo da atividade divergente",
+                registrar("Prioritário","Cálculo da atividade divergente",
                           f"Informado: {formatar_moeda(bruto)}; quantidade × unitário: {formatar_moeda(calculado)}.",
                           "Corrija o valor, a quantidade ou a fórmula original.",r,
                           informado=formatar_moeda(bruto),referencia=formatar_moeda(calculado.quantize(Decimal(".01"),rounding=ROUND_HALF_UP)),observacao="Resultado de quantidade × valor unitário.")
@@ -2781,7 +2787,7 @@ def conferir_inconsistencias(item, base):
     if informado > 0 and cobertura and calculado_total > 0:
         diferenca = min(abs(informado-calculado_total), abs(informado-bruto_por_atividade))
         if diferenca > Decimal(".02"):
-            registrar("Crítico","Valor total divergente",
+            registrar("Prioritário","Valor total divergente",
                       f"Bruto informado: {formatar_moeda(informado)}; soma independente: {formatar_moeda(calculado_total)}; diferença: {formatar_moeda(diferenca)}.",
                       "Confira as fórmulas, as quantidades e os valores unitários do relatório.",
                       informado=formatar_moeda(informado),
@@ -2793,7 +2799,7 @@ def conferir_inconsistencias(item, base):
                   "Confira manualmente os valores e os quantitativos antes de registrar.")
 
     # Mesmo CRM com nomes distintos no mesmo arquivo: sinaliza sem impedir
-    # abreviações legítimas por si só. Já os conflitos com a base bloqueiam acima.
+    # abreviações legítimas por si só; conflitos com a base são alertas prioritários.
     for _, grupo in dados.groupby("CRM_ID",dropna=False):
         crms = {chave_crm(r) for r in grupo["CRM"] if crm_valido(r)}
         nomes = {normalizar_texto(n) for n in grupo["Profissional"] if normalizar_texto(n)}
@@ -2840,38 +2846,39 @@ def filtro_ocorrencias(ocorrencias,gravidade="Todas",tipo="Todas",categoria="Tod
             and (categoria=="Todos" or (r.get("Tipo de serviço") or "Geral / cadastro")==categoria)]
 
 def mostrar_central(resultados):
+    """Ocorrências são recomendações de conferência, não condições de bloqueio."""
     ocorrencias = [r for item in resultados for r in item["ocorrencias"]]
-    criticos = sum(r["Gravidade"]=="Crítico" for r in ocorrencias)
-    alertas = sum(r["Gravidade"]=="Atenção" for r in ocorrencias)
-    corretos = sum(item["corretos"] for item in resultados)
-    st.subheader("Central de inconsistências")
-    c1,c2,c3=st.columns(3)
-    c1.metric("Cadastros coincidentes",corretos)
-    c2.metric("Alertas",alertas)
-    c3.metric("Erros críticos",criticos)
-    if criticos:
-        st.error(f"Lote bloqueado: {criticos} erro(s) crítico(s). Corrija antes de lançar.")
-    elif alertas:
-        st.warning("Revise os alertas antes de lançar.")
-    else:
-        st.success("Nenhuma inconsistência identificada nas verificações realizadas.")
-    if ocorrencias:
-        ocorrencias=sorted(ocorrencias,key=lambda r: 0 if r["Gravidade"]=="Crítico" else 1)
-        g,t,c=st.columns([1,1.6,1.3])
-        grav=g.selectbox("Gravidade",["Todas","Crítico","Atenção"],key="central_grav")
-        tipo=t.selectbox("Ocorrência",["Todas"]+sorted({r["Tipo"] for r in ocorrencias}),key="central_tipo")
-        categoria=c.selectbox("Tipo de serviço",["Todos"]+sorted({r.get("Tipo de serviço") or "Geral / cadastro" for r in ocorrencias}),key="central_categoria")
-        resultado=filtro_ocorrencias(ocorrencias,grav,tipo,categoria)
-        st.caption(f"Exibindo {len(resultado)} de {len(ocorrencias)} ocorrências. Os filtros não alteram a validação.")
+    prioritarios = sum(r["Gravidade"] == "Prioritário" for r in ocorrencias)
+    alertas = len(ocorrencias)
+    if not alertas:
+        st.success("Nenhum alerta nas verificações realizadas.")
+        return 0, 0
+    st.warning(f"{alertas} alerta(s) para conferência. Você pode prosseguir com o lançamento após revisá-los.")
+    with st.expander("Ver alertas e referências para correção"):
+        ocorrencias = sorted(ocorrencias, key=lambda r: 0 if r["Gravidade"] == "Prioritário" else 1)
+        busca = st.text_input("Pesquisar nome, CRM ou alerta", key="busca_alerta_simples")
+        busca = normalizar_texto(busca)
+        resultado = [r for r in ocorrencias if not busca or busca in normalizar_texto(
+            " ".join(str(r.get(k, "")) for k in ("Profissional", "CRM", "Parte", "Tipo", "Informado no relatório", "Referência / correção"))
+        )]
         if resultado:
-            visivel=pd.DataFrame([{"Gravidade":r["Gravidade"],"Profissional":r.get("Profissional",""),"CRM":r.get("CRM",""),"Informado no relatório":r.get("Informado no relatório") or "—","Referência / correção":r.get("Referência / correção") or "Conferência manual","Ocorrência":r["Tipo"],"Serviço":r.get("Serviço",""),"Observação":observacao_curta(r),"Parte":r.get("Parte",""),"Linha":r.get("Linha do Excel","")} for r in resultado])
-            st.dataframe(estilizar_situacoes_layout(visivel, ["Gravidade"]),hide_index=True,use_container_width=True,height=min(420,38+35*len(visivel)),column_config={"Profissional":st.column_config.TextColumn(width="medium"),"CRM":st.column_config.TextColumn(width="small"),"Informado no relatório":st.column_config.TextColumn(width="medium"),"Referência / correção":st.column_config.TextColumn(width="medium"),"Observação":st.column_config.TextColumn(width="medium"),"Serviço":st.column_config.TextColumn(width="medium")})
+            visivel = pd.DataFrame([{
+                "Parte": r.get("Parte", ""),
+                "Profissional / CRM": " · ".join(str(v) for v in (r.get("Profissional", ""), r.get("CRM", "")) if v),
+                "Alerta": r["Tipo"],
+                "Informado": r.get("Informado no relatório") or "—",
+                "Referência / correção": r.get("Referência / correção") or "—",
+                "Observação": observacao_curta(r),
+            } for r in resultado])
+            st.dataframe(visivel, hide_index=True, use_container_width=True, height=min(385, 38+35*len(visivel)),
+                         column_config={"Profissional / CRM": st.column_config.TextColumn(width="large"),
+                                        "Observação": st.column_config.TextColumn(width="medium")})
         else:
-            st.info("Nenhuma ocorrência corresponde aos filtros.")
-        df=pd.DataFrame(ocorrencias,columns=COLUNAS_INCONSISTENCIAS)
-        st.download_button("Exportar relatório completo de inconsistências",csv_inconsistencias(df),
-                           "inconsistencias_faturamento.csv","text/csv")
-    return criticos,alertas
+            st.info("Nenhum alerta corresponde à pesquisa.")
+        st.download_button("Baixar todos os alertas (CSV)",
+                           csv_inconsistencias(pd.DataFrame(ocorrencias, columns=COLUNAS_INCONSISTENCIAS)),
+                           "alertas_faturamento.csv", "text/csv")
+    return prioritarios, alertas
 
 
 def normalizar_competencia_manual(valor):
@@ -2985,11 +2992,10 @@ def mostrar_base_desconto(municipio,competencia):
     anterior=competencia_anterior(competencia)
     total=None; quantidade=0; fonte=""
     chave=(municipio,anterior)
-    st.subheader("Conferência do desconto")
     # O histórico ativo é lido diretamente pelo Apps Script do Google Sheets.
     # Snapshot por análise, com atualização explícita para reduzir chamadas.
     ref=st.session_state.get("base_desconto_2027")
-    atualizar=st.button("Atualizar faturamento anterior",key="atualizar_base_desconto")
+    atualizar=st.button("Atualizar base do desconto",key="atualizar_base_desconto")
     if atualizar or not ref or ref["chave"]!=chave:
         ref={"chave":chave,"total":None,"quantidade":0,"erro":""}
         if anterior.endswith("/2027"):
@@ -3004,7 +3010,7 @@ def mostrar_base_desconto(municipio,competencia):
     total=ref["total"]; quantidade=ref["quantidade"]
     if total is not None:
         fonte=f"Histórico ativo do Google Sheets ({quantidade} relatório(s))"
-        st.caption("Confira se o faturamento anterior está fechado e se todas as partes foram registradas.")
+        # O valor anterior vem do histórico ativo, sem desconto.
     else:
         st.warning((ref.get("erro") or "Não há relatórios ativos para o mês anterior.")+" Informe o valor bruto anterior da planilha, se disponível.")
         manual=st.text_input(f"Faturamento bruto de {anterior} (R$)",placeholder="Ex.: 1.200.000,00",key=f"base_desconto_manual_{municipio}_{anterior}")
@@ -3014,11 +3020,10 @@ def mostrar_base_desconto(municipio,competencia):
             st.error("Informe um valor monetário válido e não negativo.")
         fonte="Valor informado manualmente" if total is not None else "Base anterior indisponível"
     taxa=taxa_desconto_mensal(total) if total is not None else None
-    c1,c2,c3=st.columns([1,1.4,1])
-    c1.metric("Competência anterior",anterior)
-    c2.metric("Faturamento bruto anterior",formatar_moeda(total) if total is not None else "—")
-    c3.metric("Desconto esperado",percentual_desconto(taxa))
-    st.caption(f"Fonte: {fonte}. Critérios: acima de R$ 600 mil (1%), R$ 1 milhão (1,5%) e R$ 1,5 milhão (2%).")
+    valor_texto=formatar_moeda(total) if total is not None else "—"
+    st.markdown(f"**Desconto esperado: {percentual_desconto(taxa)}** · Faturamento bruto de {anterior}: {valor_texto}")
+    with st.expander("Fonte e faixas do desconto"):
+        st.caption(f"Fonte: {fonte}. Confira se o faturamento bruto anterior está fechado. Acima de R$ 600 mil: 1%; R$ 1 milhão: 1,5%; R$ 1,5 milhão: 2%.")
     return {"anterior":anterior,"total":total,"taxa":taxa,"fonte":fonte,"automatico":ref["total"] is not None,"quantidade":quantidade}
 
 
@@ -3200,7 +3205,7 @@ def mostrar_comprovante_lancamento():
 
 
 def render_confirmacao_lancamento(payloads,municipio,mes,alertas,ocorrencias=(),base_desc=None):
-    st.subheader("3. Prévia e lançamento")
+    st.subheader("Lançamento")
     assinatura=assinatura_lancamento(payloads,usuario_logado_nome(),usuario_logado_perfil())
     # Uma única autorização final vale apenas para os relatórios e alertas conferidos.
     revisao=json.dumps([assinatura,alertas,ocorrencias,base_desc],sort_keys=True,ensure_ascii=False,default=str)
@@ -3253,14 +3258,11 @@ def render_confirmacao_lancamento(payloads,municipio,mes,alertas,ocorrencias=(),
         except Exception as e:
             st.error(f"Não foi possível calcular a prévia: {e}")
             return
-        colunas=st.columns(4 if substituir else 3)
-        colunas[0].metric("Valor atual na linha",formatar_moeda(calc["atual"]/100))
-        colunas[1].metric("Valor dos novos relatórios",formatar_moeda(calc["entrada"]/100))
+        texto_valores = f'Valor atual: {formatar_moeda(calc["atual"]/100)} · Novos relatórios: {formatar_moeda(calc["entrada"]/100)}'
         if substituir:
-            colunas[2].metric("Valor retirado",formatar_moeda(calc["retirada"]/100))
-        colunas[-1].metric("Total previsto após lançamento",formatar_moeda(calc["projetado"]/100),
-                            delta=formatar_moeda(calc["variacao"]/100) if calc["variacao"]>=0 else "-"+formatar_moeda(-calc["variacao"]/100),
-                            delta_color="off")
+            texto_valores += f' · Valor retirado: {formatar_moeda(calc["retirada"]/100)}'
+        st.caption(texto_valores)
+        st.metric("Total previsto após lançamento", formatar_moeda(calc["projetado"]/100))
         st.markdown("**Relatórios que serão registrados**")
         st.dataframe(tabela_previa_lancamento(calc),hide_index=True,use_container_width=True)
         with st.expander("Quantitativos destes relatórios"):
@@ -3268,10 +3270,10 @@ def render_confirmacao_lancamento(payloads,municipio,mes,alertas,ocorrencias=(),
             st.dataframe(pd.DataFrame([{"Parte":p["parte"],**{v:p[k] for k,v in campos.items()}} for p in payloads]),hide_index=True,use_container_width=True)
             st.caption("Quantitativos apenas dos arquivos selecionados. O total de médicos únicos e os totais acumulados são recalculados pelo Google Sheets; a fórmula do prestador é preservada.")
         if alertas:
-            st.warning(f"{alertas} alerta(s) de atenção. Confira antes de autorizar o lançamento; os dados originais não serão corrigidos automaticamente.")
+            st.caption(f"{alertas} alerta(s) para revisão. Os dados originais serão mantidos no lançamento.")
         texto_confirmacao="Conferi os relatórios, o município, a competência, as partes e os valores acima"
         if alertas:
-            texto_confirmacao+=", incluindo os alertas de atenção"
+            texto_confirmacao+=", incluindo os alertas apresentados"
         if base_desc:
             texto_confirmacao+=". Conferi também a referência do desconto ou a sua indisponibilidade"
         texto_confirmacao+=". Autorizo o lançamento."
@@ -3370,11 +3372,14 @@ def sugestao_comum(sugestoes,campo):
 
 def render_validacao():
     st.title("Validar e lançar relatórios")
-    st.caption("Anexe os arquivos, confira o lote e autorize o lançamento no Google Sheets.")
     mostrar_comprovante_lancamento()
     with st.container(border=True):
-        st.subheader("1. Arquivos e identificação")
-        arquivos=st.file_uploader("Selecione os relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,key="relatorios_validacao_2027")
+        arquivos=st.file_uploader("Anexar relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,key="relatorios_validacao_2027")
+        if not arquivos:
+            st.session_state.pop("analises_2027", None)
+            st.session_state.pop("base_desconto_2027", None)
+            limpar_previa_lancamento()
+            return
         sugestoes=[sugerir_dados_arquivo(a.name,MUNICIPIOS) for a in arquivos or []]
         lote=hashlib.sha256(json.dumps([(a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in arquivos or []],ensure_ascii=False).encode()).hexdigest()[:24]
         mun_sug=sugestao_comum(sugestoes,"municipio")
@@ -3392,8 +3397,6 @@ def render_validacao():
                 y.caption("Informe uma competência válida no formato MM/AAAA.")
         else:
             mes=escolha
-        if mun_sug or mes_sug:
-            st.caption("Sugestões pelo nome do arquivo: "+ " | ".join(v for v in [mun_sug,mes_sug] if v)+". Confira e altere se necessário.")
         if len({s["municipio"] for s in sugestoes if s["municipio"]})>1 or len({s["competencia"] for s in sugestoes if s["competencia"]})>1:
             st.warning("Os nomes dos arquivos sugerem municípios ou competências distintos. Separe os lotes ou confirme o destino correto.")
         if periodo_sug and not mes_sug:
@@ -3408,7 +3411,8 @@ def render_validacao():
             h=hashlib.sha256(b).hexdigest()
             try:
                 abas=listar_abas_planilha_cache(b,a.name)
-                with st.expander(f"Relatório {idx+1:02d} · {a.name}", expanded=True):
+                abrir_config = len(arquivos)==1 or idx==0 or not sugestoes[idx].get("parte") or len(abas)!=1
+                with st.expander(a.name, expanded=abrir_config):
                     parte=selecionar_parte(a.name, f"{idx}_{h}")
                     escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
                 configs.append((a.name,b,h,parte,escolhidas))
@@ -3431,12 +3435,12 @@ def render_validacao():
                 try:
                     dados,atividades,diagnostico=processar_relatorio_cache(b,nome,tuple(abas),PARSER_VERSION)
                     if dados.empty: raise ValueError("Nenhum lançamento encontrado.")
-                    item=dict(arquivo=nome,hash=h,municipio=municipio,competencia=mes,dados=dados,atividades=atividades,diagnostico=diagnostico,parte=parte,abas=tuple(abas))
+                    item=dict(arquivo=nome,hash=h,municipio=municipio,competencia=mes,dados=dados,atividades=atividades,diagnostico=diagnostico,parte=parte,abas=tuple(abas),parser_version=PARSER_VERSION)
                     resultados.append(item)
                 except Exception as e: st.error(f"{nome}: {e}")
             if len(resultados)==len(configs): st.session_state["analises_2027"]=resultados
     analises=st.session_state.get("analises_2027",[])
-    if analises and "versoes_oficiais" in analises[0]:
+    if analises and any(a.get("parser_version") != PARSER_VERSION for a in analises):
         st.session_state.pop("analises_2027",None)
         limpar_previa_lancamento()
         st.info("Analise os relatórios novamente para usar a nova versão.")
@@ -3452,96 +3456,75 @@ def render_validacao():
     except Exception as erro:
         st.error(f"Não foi possível concluir a validação: {erro}")
         return
-    st.subheader("2. Conferência do lote")
-    with st.container(border=True):
-        base_desc=mostrar_base_desconto(municipio,mes)
-    for a,c in zip(analises,conferencias):
+    base_desc = mostrar_base_desconto(municipio, mes)
+    for a, c in zip(analises, conferencias):
         try:
-            desc=conferir_desconto_relatorio(a,base_desc)
-            c["desconto"]=desc
+            desc = conferir_desconto_relatorio(a, base_desc)
+            c["desconto"] = desc
             c["ocorrencias"].extend(desc["ocorrencias"])
         except Exception:
             c["ocorrencias"].append({"Gravidade":"Atenção","Tipo":"Desconto não conferido","Arquivo":a["arquivo"],"Parte":a["parte"],"Profissional":"","CRM":"","Informado no relatório":"—","Referência / correção":"Conferência manual","Observação curta":"Não foi possível concluir a leitura dos descontos.","Detalhe":"Não foi possível concluir a leitura dos descontos.","Ação recomendada":"Confira o desconto no relatório original."})
-    with st.container(border=True):
-        criticos,alertas=mostrar_central(conferencias)
-    st.subheader("Resumo dos relatórios analisados")
-    payloads = []
-    resumo_lote = []
+
+    st.subheader("Resumo do lote")
+    payloads, resumo_lote = [], []
     for a, conf in zip(analises, conferencias):
-        resumo = conf["resumo"]
-        erros_item = sum(x["Gravidade"] == "Crítico" for x in conf["ocorrencias"])
-        alertas_item = sum(x["Gravidade"] == "Atenção" for x in conf["ocorrencias"])
-        situacao = "Bloqueado" if erros_item else ("A conferir" if alertas_item else "Sem inconsistências")
-        desc = conf.get("desconto")
-        situacao_desc = (
-            "Não conferido" if not desc else
-            "Parcial" if desc["incompleto"] else
-            "A conferir" if desc["ocorrencias"] else "Coerente"
-        )
+        resumo, desc = conf["resumo"], conf.get("desconto")
         resumo_lote.append({
             "Parte": a["parte"],
             "Valor bruto": formatar_moeda(resumo["Valor total"]),
+            "Médicos": resumo["Profissionais"],
             "Desconto informado": moeda_desconto(desc["informado"]) if desc and desc["informado"] is not None else "—",
             "Desconto esperado": moeda_desconto(desc["esperado"]) if desc and desc["esperado"] is not None else "—",
-            "Desconto": situacao_desc,
-            "Situação": situacao,
-            "Críticos": erros_item,
-            "Alertas": alertas_item,
-            "Médicos": resumo["Profissionais"],
-            "Plantões": formatar_numero(resumo["Plantoes"], 2),
-            "Arquivo": a["arquivo"]
+            "Alertas": len(conf["ocorrencias"]),
         })
-        # Preparação e bloqueios mantidos: o filtro de detalhes não interfere no lote.
-        if criticos or somente_consulta:
+        # Alertas de cadastro, cálculo e desconto não impedem a preparação.
+        if somente_consulta:
             continue
         try:
-            p = preparar_lancamento(a, a["parte"])
-            payloads.append(p)
+            payloads.append(preparar_lancamento(a, a["parte"]))
         except Exception as e:
-            st.error(str(e))
-    with st.container(border=True):
-        st.dataframe(estilizar_situacoes_layout(pd.DataFrame(resumo_lote), ["Situação", "Desconto"]),
-                     hide_index=True, use_container_width=True, height=min(430, 38 + 35 * len(resumo_lote)),
-                     column_config={"Arquivo": st.column_config.TextColumn(width="large"),
-                                    "Situação": st.column_config.TextColumn(width="medium")})
-        detalhe = st.selectbox("Detalhar relatório (opcional)", ["Nenhum"] + list(range(len(analises))),
-                               format_func=lambda i: "Selecione um relatório" if i == "Nenhum" else
-                               f'{analises[i]["parte"]} — {analises[i]["arquivo"]}',
-                               key=f"detalhe_layout_{lote}")
-        if detalhe != "Nenhum":
-            a, conf = analises[detalhe], conferencias[detalhe]
-            modo = st.radio("O que deseja consultar?", ["Serviços e quantitativos", "Desconto", "Produção e diagnóstico"],
-                            horizontal=True, key=f"tipo_detalhe_layout_{a['hash']}")
-            if modo == "Serviços e quantitativos":
-                if a.get("atividades") is not None and not a["atividades"].empty:
-                    mostrar_servicos_relatorio(a)
-                else:
-                    st.info("Nenhuma atividade detalhada foi identificada.")
-            elif modo == "Desconto":
-                if conf.get("desconto"):
-                    mostrar_resultado_desconto(a, conf["desconto"], expanded=True)
-                else:
-                    st.info("A conferência de desconto não pôde ser concluída. Verifique a Central de Inconsistências.")
+            st.error(f'{a["parte"]}: {e}')
+
+    st.dataframe(pd.DataFrame(resumo_lote), hide_index=True, use_container_width=True,
+                 height=min(350, 38+35*len(resumo_lote)))
+    if any(not crm_valido(v) for a in analises for v in a["dados"]["CRM"]):
+        st.caption("CRM ausente ou inválido: contagem provisória pelo nome. Pode haver diferenças no total de médicos até regularizar o cadastro.")
+    _, alertas = mostrar_central(conferencias)
+    chave_detalhe = f"mostrar_detalhe_simples_{lote}"
+    if st.checkbox("Mostrar detalhes do relatório", key=chave_detalhe):
+        detalhe = (st.selectbox("Relatório", list(range(len(analises))),
+                                format_func=lambda i: f'{analises[i]["parte"]} — {analises[i]["arquivo"]}',
+                                key=f"detalhe_simples_{lote}") if len(analises)>1 else 0)
+        a, conf = analises[detalhe], conferencias[detalhe]
+        modo = st.radio("Consultar", ["Serviços e quantitativos", "Desconto", "Produção e diagnóstico"],
+                        horizontal=True, key=f"tipo_detalhe_simples_{a['hash']}")
+        if modo == "Serviços e quantitativos":
+            if a.get("atividades") is not None and not a["atividades"].empty:
+                mostrar_servicos_relatorio(a)
             else:
-                mostrar_analise(a["dados"], a["atividades"], a["diagnostico"])
+                st.info("Nenhuma atividade detalhada identificada.")
+        elif modo == "Desconto":
+            if conf.get("desconto"):
+                mostrar_resultado_desconto(a, conf["desconto"], expanded=True)
+            else:
+                st.info("Conferência de desconto indisponível.")
+        else:
+            mostrar_analise(a["dados"], a["atividades"], a["diagnostico"])
     if somente_consulta:
-        st.subheader("3. Lançamento")
         st.session_state.pop("previa_2027",None)
-        st.info("Validação concluída em modo consulta. O lançamento está indisponível para competências fora de 2027.")
+        st.info("Competência fora de 2027: somente consulta.")
         return
-    if criticos:
-        st.subheader("3. Lançamento")
-        st.session_state.pop("previa_2027",None)
-        st.info("Nenhum relatório do lote será enviado enquanto houver erros críticos.")
+    if usuario_logado_perfil() not in ("Administrador", "Lançador"):
+        st.info("Seu perfil pode validar, mas não registrar relatórios.")
         return
-    if usuario_logado_perfil() not in ("Administrador","Lançador"):
-        st.info("Seu perfil pode validar, mas não registrar relatórios."); return
     if len(payloads)!=len(analises):
         limpar_previa_lancamento()
-        st.error("Não foi possível preparar todos os relatórios. Revise os erros antes de registrar."); return
-    render_confirmacao_lancamento(payloads,municipio,mes,alertas,
+        st.error("Não foi possível preparar todos os arquivos para envio. Verifique a leitura dos relatórios.")
+        return
+    render_confirmacao_lancamento(payloads, municipio, mes, alertas,
                                   ocorrencias=[c["ocorrencias"] for c in conferencias],
                                   base_desc=base_desc)
+
 
 # ============================================================
 # CONFERÊNCIA RÁPIDA — SOMENTE NOMES E CRMS
