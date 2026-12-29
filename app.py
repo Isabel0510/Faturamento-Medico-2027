@@ -17,7 +17,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "6.1-2027"
+VERSAO = "6.2-2027"
 PARSER_VERSION = "3.22-crm-alerta"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -3183,24 +3183,34 @@ def limpar_previa_lancamento():
             st.session_state.pop(chave,None)
 
 
+def limpar_formulario_pos_lancamento():
+    """Reseta o uploader somente após confirmação do envio, mantendo o recibo."""
+    # Streamlit não permite atribuir diretamente ao file_uploader. Alterar
+    # sua chave cria um seletor vazio e descarta os anexos da interface.
+    st.session_state["geracao_upload_validacao_2027"] = st.session_state.get("geracao_upload_validacao_2027", 0) + 1
+    st.session_state.pop("analises_2027", None)
+    st.session_state.pop("base_desconto_2027", None)
+    limpar_previa_lancamento()
+
+
 def mostrar_comprovante_lancamento():
-    r=st.session_state.get("recibo_lancamento_2027")
-    if not r: return
-    with st.container(border=True):
-        st.success("Lançamento confirmado pelo Google Sheets")
-        st.markdown(f'**{r["municipio"]} · {r["competencia"]}**')
+    r = st.session_state.get("recibo_lancamento_2027")
+    if not r:
+        return
+    st.success(f'Lançamento confirmado · {r["municipio"]} · {r["competencia"]}. A tela está pronta para o próximo relatório.')
+    if r["divergencia"]:
+        st.warning("O total retornado pela planilha difere da prévia. Consulte o histórico antes de realizar outro lançamento.")
+    with st.expander("Ver comprovante do último lançamento"):
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Relatórios enviados", len(r["partes"]))
+        c2.metric("Total da linha na planilha", formatar_moeda(r["valor_total"]))
+        c3.metric("Médicos únicos na linha", formatar_numero(r["profissionais"]))
         st.caption(f'Aba {r["aba"]} · linha {r["linha"]} · responsável: {r["responsavel"]}')
-        c1,c2,c3=st.columns(3)
-        c1.metric("Relatórios enviados",len(r["partes"]))
-        c2.metric("Total da linha após o lançamento",formatar_moeda(r["valor_total"]))
-        c3.metric("Médicos únicos na linha",formatar_numero(r["profissionais"]))
-        st.dataframe(pd.DataFrame([{"Parte":x["Parte"],"Ação":x["Ação"],"Valor registrado":formatar_moeda(x["Valor do relatório"]/100)} for x in r["partes"]]),
-                     hide_index=True,use_container_width=True)
-        if r["divergencia"]:
-            st.warning("O total retornado pela planilha difere da prévia. Consulte o histórico antes de realizar outro lançamento.")
-        st.caption("Confirmação da resposta da integração; o histórico permanece disponível para consulta.")
-        if st.button("Fechar comprovante",key="fechar_recibo_2027"):
-            st.session_state.pop("recibo_lancamento_2027",None)
+        st.dataframe(pd.DataFrame([{"Parte": x["Parte"], "Ação": x["Ação"],
+                                   "Valor registrado": formatar_moeda(x["Valor do relatório"]/100)} for x in r["partes"]]),
+                     hide_index=True, use_container_width=True)
+        if st.button("Fechar comprovante", key="fechar_recibo_2027"):
+            st.session_state.pop("recibo_lancamento_2027", None)
             st.rerun()
 
 
@@ -3315,8 +3325,7 @@ def render_confirmacao_lancamento(payloads,municipio,mes,alertas,ocorrencias=(),
                     "responsavel":usuario_logado_nome(),"valor_total":resposta["valor_total"],
                     "profissionais":resposta["profissionais"],"partes":calc["linhas"],
                     "divergencia":valor_historico_centavos(resposta["valor_total"])!=calc["projetado"] or int(resposta["linha"])!=int(ret["linha"])}
-                st.session_state.pop("analises_2027",None)
-                limpar_previa_lancamento()
+                limpar_formulario_pos_lancamento()
                 st.rerun()
             except Exception as e:
                 limpar_previa_lancamento()
@@ -3374,14 +3383,16 @@ def render_validacao():
     st.title("Validar e lançar relatórios")
     mostrar_comprovante_lancamento()
     with st.container(border=True):
-        arquivos=st.file_uploader("Anexar relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,key="relatorios_validacao_2027")
+        geracao = st.session_state.get("geracao_upload_validacao_2027", 0)
+        arquivos=st.file_uploader("Anexar relatórios",type=["xlsx","xlsm","ods"],accept_multiple_files=True,
+                                  key=f"relatorios_validacao_2027_{geracao}")
         if not arquivos:
             st.session_state.pop("analises_2027", None)
             st.session_state.pop("base_desconto_2027", None)
             limpar_previa_lancamento()
             return
         sugestoes=[sugerir_dados_arquivo(a.name,MUNICIPIOS) for a in arquivos or []]
-        lote=hashlib.sha256(json.dumps([(a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in arquivos or []],ensure_ascii=False).encode()).hexdigest()[:24]
+        lote=hashlib.sha256(json.dumps([geracao,[(a.name,hashlib.sha256(a.getvalue()).hexdigest()) for a in arquivos or []]],ensure_ascii=False).encode()).hexdigest()[:24]
         mun_sug=sugestao_comum(sugestoes,"municipio")
         mes_sug=sugestao_comum(sugestoes,"competencia")
         periodo_sug=sugestao_comum(sugestoes,"periodo")
@@ -3413,8 +3424,8 @@ def render_validacao():
                 abas=listar_abas_planilha_cache(b,a.name)
                 abrir_config = len(arquivos)==1 or idx==0 or not sugestoes[idx].get("parte") or len(abas)!=1
                 with st.expander(a.name, expanded=abrir_config):
-                    parte=selecionar_parte(a.name, f"{idx}_{h}")
-                    escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{idx}_{h}")
+                    parte=selecionar_parte(a.name, f"{geracao}_{idx}_{h}")
+                    escolhidas=st.multiselect("Abas",abas,default=abas if len(abas)==1 else [],key=f"abas_{geracao}_{idx}_{h}")
                 configs.append((a.name,b,h,parte,escolhidas))
             except Exception as e: st.error(f"{a.name}: {e}")
     if st.button("Analisar relatórios",type="primary",disabled=not arquivos or not mes,use_container_width=True):
@@ -4012,6 +4023,59 @@ def aplicar_layout():
     }
     button:focus-visible { outline: 2px solid #1a9486; outline-offset: 2px; }
     [data-testid="stMain"] hr { border-color: var(--fm-border); }
+    .painel-kpis {
+        display: grid;
+        grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) minmax(0, 1fr);
+        gap: 14px;
+        margin: .15rem 0 .35rem;
+    }
+    .painel-kpi {
+        background: #fff;
+        border: 1px solid #dce4ec;
+        border-radius: 13px;
+        padding: 18px 20px;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-height: 117px;
+        box-shadow: 0 2px 5px rgba(20,45,64,.04);
+    }
+    .painel-kpi-principal {
+        background: linear-gradient(135deg,#112c41,#174b5c);
+        border-color: #193e52;
+        color: #fff;
+    }
+    .painel-kpi-label {
+        color: #4e6274;
+        font-size: .86rem;
+        font-weight: 590;
+        line-height: 1.3;
+        margin-bottom: .8rem;
+    }
+    .painel-kpi-valor {
+        color: #142d40;
+        font-size: clamp(1.45rem, 2.3vw, 2.1rem);
+        line-height: 1.17;
+        letter-spacing: -.045em;
+        font-weight: 740;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+    }
+    .painel-kpi-principal .painel-kpi-label { color: #d9e7ed; }
+    .painel-kpi-principal .painel-kpi-valor {
+        color: #fff;
+        font-size: clamp(1.55rem, 2.7vw, 2.45rem);
+    }
+    @media (max-width: 820px) {
+        .painel-kpis { grid-template-columns: repeat(2,minmax(0,1fr)); }
+        .painel-kpi-principal { grid-column: 1 / -1; }
+        .painel-kpi { padding: 14px 16px; min-height: 95px; }
+    }
+    @media (max-width: 420px) {
+        .painel-kpis { grid-template-columns: minmax(0,1fr); gap: 8px; }
+        .painel-kpi-principal { grid-column: auto; }
+    }
     @media (max-width: 900px) {
         [data-testid="stMainBlockContainer"], .block-container { padding: 1.65rem 1.25rem 2.5rem; }
         [data-testid="stMetric"] { padding: .85rem; min-height: 92px; }
@@ -4056,19 +4120,12 @@ def ir_para_pagina_layout(pagina):
 
 def atalhos_painel_layout():
     esquerda, direita = st.columns(2)
-    with esquerda:
-        with st.container(border=True):
-            st.markdown("**Conferência rápida**")
-            st.caption("Identifique nomes e CRMs sem informar dados do faturamento.")
-            st.button("Conferir nomes e CRMs", use_container_width=True, key="atalho_crm_layout",
-                      on_click=ir_para_pagina_layout, args=("Conferência rápida de CRM",))
-    with direita:
-        with st.container(border=True):
-            st.markdown("**Validação e lançamento**")
-            st.caption("Confira as partes, os descontos e os valores antes de registrar.")
-            st.button("Validar e lançar relatórios", type="primary", use_container_width=True,
-                      key="atalho_lancamento_layout", on_click=ir_para_pagina_layout,
-                      args=("Validar relatórios",))
+    esquerda.button("Novo lançamento", type="primary", use_container_width=True,
+                    key="atalho_lancamento_layout", on_click=ir_para_pagina_layout,
+                    args=("Validar relatórios",))
+    direita.button("Conferir nomes e CRMs", use_container_width=True,
+                   key="atalho_crm_layout", on_click=ir_para_pagina_layout,
+                   args=("Conferência rápida de CRM",))
 
 
 def dados_painel(registros, competencia="Todas as competências"):
@@ -4104,95 +4161,183 @@ def dados_painel(registros, competencia="Todas as competências"):
     return dados,agrupado,float(dados["centavos"].sum())/100
 
 
-def grafico_municipios(agrupado):
-    # Vega-Lite faz parte do Streamlit; não exige uma nova dependência do projeto.
-    altura=max(220, len(agrupado)*35)
-    spec={
-        "mark":{"type":"bar","cornerRadiusEnd":5,"height":{"band":0.6},"color":"#16877A"},
-        "encoding":{
-            "y":{"field":"Município / ente","type":"nominal","title":None,
-                 "sort":{"field":"Valor total","order":"descending"},
-                 "axis":{"labelLimit":240,"labelFontSize":12,"labelPadding":9,"ticks":False,"domain":False}},
-            "x":{"field":"Valor total","type":"quantitative","title":"Valor registrado (R$)",
-                 "axis":{"format":".3s","grid":True,"gridColor":"#E3EAF0","domain":False,"labelColor":"#526778"},
-                 "scale":{"zero":True}},
-            "tooltip":[{"field":"Município / ente","type":"nominal","title":"Município / ente"},
-                       {"field":"Valor em reais","type":"nominal","title":"Valor total"},
-                       {"field":"Relatórios","type":"quantitative","title":"Relatórios ativos"}]
+def painel_indicadores(registros_count, municipios_count, total):
+    """Três indicadores, com o valor financeiro como informação principal."""
+    st.markdown(
+        '<div class="painel-kpis">'
+        '<div class="painel-kpi painel-kpi-principal"><div class="painel-kpi-label">Faturamento bruto registrado</div>'
+        f'<div class="painel-kpi-valor">{escape(formatar_moeda(total))}</div></div>'
+        '<div class="painel-kpi"><div class="painel-kpi-label">Relatórios ativos</div>'
+        f'<div class="painel-kpi-valor">{escape(formatar_numero(registros_count))}</div></div>'
+        '<div class="painel-kpi"><div class="painel-kpi-label">Municípios / entes com lançamento</div>'
+        f'<div class="painel-kpi-valor">{escape(formatar_numero(municipios_count))}</div></div>'
+        '</div>', unsafe_allow_html=True)
+
+
+def municipios_painel(registros, municipios):
+    unicos = {normalizar_texto(m): m for m in municipios if str(m).strip()}
+    for r in registros:
+        nome = str(r.get("municipio", "")).strip()
+        if nome:
+            unicos.setdefault(normalizar_texto(nome), nome)
+    return sorted(unicos.values(), key=normalizar_texto)
+
+
+def dados_evolucao_painel(dados):
+    """Mostra os valores brutos registrados em cada mês, sem inferir fechamento."""
+    meses = ("Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez")
+    competencias = {f"{i:02d}/2027": nome for i, nome in enumerate(meses, 1)}
+    if not set(dados["competencia"]).issubset(competencias):
+        raise ValueError("Há competências fora de 2027 no histórico. Consulte a visão por município.")
+    grupos = dados.groupby("competencia", dropna=False).agg(centavos=("centavos", "sum"), relatorios=("centavos", "size"))
+    resultado = []
+    for competencia, nome in competencias.items():
+        centavos = int(grupos.loc[competencia, "centavos"]) if competencia in grupos.index else 0
+        qtd = int(grupos.loc[competencia, "relatorios"]) if competencia in grupos.index else 0
+        resultado.append({"Mês": nome, "Competência": competencia, "Valor total": centavos/100,
+                          "Valor em reais": formatar_moeda(centavos/100),
+                          "Relatórios": qtd, "Situação": "Com lançamentos" if qtd else "Sem lançamentos"})
+    return pd.DataFrame(resultado)
+
+
+def grafico_evolucao_painel(evolucao):
+    tooltip = [{"field": "Competência", "type": "nominal", "title": "Competência"},
+               {"field": "Valor em reais", "type": "nominal", "title": "Valor bruto registrado"},
+               {"field": "Relatórios", "type": "quantitative", "title": "Relatórios ativos"},
+               {"field": "Situação", "type": "nominal", "title": "Situação"}]
+    spec = {
+        "mark": {"type": "bar", "cornerRadiusTopLeft": 4, "cornerRadiusTopRight": 4},
+        "encoding": {
+            "x": {"field": "Mês", "type": "ordinal", "title": None,
+                  "sort": evolucao["Mês"].tolist(),
+                  "axis": {"labelAngle": 0, "labelPadding": 8, "domain": False, "ticks": False}},
+            "y": {"field": "Valor total", "type": "quantitative", "title": "Valor bruto (R$)",
+                  "scale": {"zero": True},
+                  "axis": {"format": "~s", "grid": True, "gridColor": "#E2E8EE", "domain": False,
+                           "labelColor": "#4E6274", "titleColor": "#4E6274"}},
+            "color": {"condition": {"test": 'datum["Relatórios"] > 0', "value": "#138579"}, "value": "#DCE4EC"},
+            "tooltip": tooltip,
         },
-        "height":altura,
-        "config":{"view":{"stroke":None},"axis":{"titleFontSize":12,"titleColor":"#526778"}}
+        "height": 275,
+        "config": {"view": {"stroke": None}, "axis": {"labelFontSize": 12, "titleFontSize": 12}},
     }
-    st.vega_lite_chart(agrupado[["Município / ente","Valor total","Relatórios","Valor em reais"]],
-                       spec,use_container_width=True)
+    st.vega_lite_chart(evolucao, spec, use_container_width=True)
+    st.caption("Meses sem lançamentos ativos aparecem sem barra. Os valores não indicam fechamento da competência.")
+
+
+def grafico_municipios(agrupado):
+    """Barras com valores em reais identificados sem depender do cursor."""
+    if agrupado.empty:
+        return
+    maior = max(0.0, float(agrupado["Valor total"].max()))
+    menor = min(0.0, float(agrupado["Valor total"].min()))
+    escala = {"domain": [menor * 1.1, max(1.0, maior * 1.38, abs(menor) * .25)], "nice": False}
+    tooltip = [
+        {"field": "Município / ente", "type": "nominal", "title": "Município / ente"},
+        {"field": "Valor em reais", "type": "nominal", "title": "Valor bruto registrado"},
+        {"field": "Relatórios", "type": "quantitative", "title": "Relatórios ativos"},
+    ]
+    spec = {
+        "height": max(90, len(agrupado) * 33),
+        "encoding": {
+            "y": {"field": "Município / ente", "type": "nominal", "title": None,
+                  "sort": {"field": "Valor total", "order": "descending"},
+                  "axis": {"labelLimit": 210, "labelFontSize": 12, "labelPadding": 9, "ticks": False, "domain": False}},
+            "x": {"field": "Valor total", "type": "quantitative", "axis": None, "scale": escala},
+            "tooltip": tooltip,
+        },
+        "layer": [
+            {"mark": {"type": "bar", "cornerRadiusEnd": 4, "height": {"band": .62}, "color": "#138579"}},
+            {"mark": {"type": "text", "align": "left", "dx": 8, "fontSize": 11, "fontWeight": 600,
+                      "color": "#17324A", "clip": False},
+             "encoding": {"text": {"field": "Valor em reais", "type": "nominal"}}},
+        ],
+        "config": {"view": {"stroke": None}, "axis": {"labelColor": "#4E6274"}},
+    }
+    st.vega_lite_chart(agrupado[["Município / ente", "Valor total", "Relatórios", "Valor em reais"]],
+                       spec, use_container_width=True)
 
 
 def render_painel():
     st.title("Painel de faturamento")
-    st.caption("Acompanhe os relatórios ativos e o faturamento bruto registrado em 2027.")
+    st.caption("2027 · Relatórios ativos no Google Sheets")
     atalhos_painel_layout()
     try:
-        registros = recarregar_historico()
+        with st.spinner("Atualizando faturamento..."):
+            registros = recarregar_historico()
         if not isinstance(registros, list):
             raise ValueError("O histórico retornou em formato inesperado.")
     except Exception as erro:
-        st.error("Não foi possível consultar os dados do faturamento. Nenhum valor será exibido até restabelecer a conexão.")
+        st.error("Não foi possível consultar o faturamento. Os valores não serão exibidos até reconectar.")
         with st.expander("Detalhes da conexão"):
             st.write(str(erro))
         if st.button("Tentar novamente"):
             st.rerun()
         return
 
-    st.subheader("Resumo financeiro")
     meses = ["Todas as competências"] + [f"{m:02d}/2027" for m in range(1, 13)]
-    f, refresh = st.columns([3, 1])
-    competencia = f.selectbox("Competência", meses, key="competencia_painel")
-    with refresh:
+    opcoes_municipio = ["Todos"] + municipios_painel(registros, MUNICIPIOS)
+    filtro_mes, filtro_municipio, atualizar = st.columns([1.25, 1.65, .75])
+    competencia = filtro_mes.selectbox("Competência", meses, key="competencia_painel")
+    municipio = filtro_municipio.selectbox("Município / ente", opcoes_municipio, key="municipio_painel_2027")
+    with atualizar:
         st.write("")
-        st.button("Atualizar painel", use_container_width=True, key="atualizar_painel")
+        st.button("Atualizar", use_container_width=True, key="atualizar_painel")
+    fonte = [r for r in registros if municipio == "Todos" or normalizar_texto(r.get("municipio")) == normalizar_texto(municipio)]
     try:
-        dados, agrupado, total = dados_painel(registros, competencia)
+        dados, agrupado, total = dados_painel(fonte, competencia)
     except ValueError as erro:
         st.error(str(erro))
         return
-    c1, c2, c3 = st.columns([1.5, 1, 1])
-    c1.metric("Valor total registrado", formatar_moeda(total))
-    c2.metric("Relatórios ativos", formatar_numero(len(dados)))
-    c3.metric("Municípios / entes", formatar_numero(len(agrupado)))
-    st.caption("Valores brutos dos relatórios ativos, sem os registros excluídos ou substituídos.")
+    painel_indicadores(len(dados), len(agrupado), total)
+    st.caption("Valores brutos, antes de descontos, considerando somente os filtros selecionados.")
 
-    if agrupado.empty:
-        st.info("Ainda não há relatórios ativos para a competência selecionada.")
+    if dados.empty:
+        st.info("Nenhum relatório ativo para esta seleção.")
         return
-    esquerda, direita = st.columns([1.55, 1])
-    with esquerda:
-        with st.container(border=True):
-            st.subheader("Faturamento por município")
-            limite = st.selectbox("Mostrar no gráfico", ["10 maiores", "20 maiores", "Todos"],
-                                 key="limite_grafico_painel")
-            visivel = agrupado.head(10 if limite == "10 maiores" else 20) if limite != "Todos" else agrupado
+
+    # Um único gráfico por vez. Quando há um município escolhido, a série
+    # mensal é a visão inicial mais útil (se todas as competências estiverem selecionadas).
+    with st.container(border=True):
+        if competencia == "Todas as competências":
+            modo = st.radio("Visualizar faturamento", ["Por município", "Por competência"],
+                            index=1 if municipio != "Todos" else 0, horizontal=True,
+                            key=f"visao_grafico_painel_{int(municipio != 'Todos')}")
+        else:
+            modo = "Por município"
+        if modo == "Por competência":
+            st.subheader("Evolução do faturamento em 2027")
+            try:
+                evolucao = dados_evolucao_painel(dados)
+            except ValueError as erro:
+                st.warning(str(erro))
+            else:
+                grafico_evolucao_painel(evolucao)
+        else:
+            st.subheader("Faturamento por município / ente")
+            visivel = agrupado.head(8)
             grafico_municipios(visivel)
             if len(visivel) < len(agrupado):
-                st.caption(f"Gráfico: {len(visivel)} de {len(agrupado)} municípios / entes. Os totais do painel incluem todos.")
-    with direita:
-        with st.container(border=True):
-            st.subheader("Últimos lançamentos")
-            recentes = dados.sort_values("data", ascending=False).head(10).copy()
-            recentes["valor_total"] = recentes["valor_total"].map(formatar_moeda)
-            st.dataframe(recentes[["municipio", "competencia", "parte", "valor_total"]].rename(columns={
-                "competencia": "Competência", "municipio": "Município / ente",
-                "parte": "Parte / unidade", "valor_total": "Valor total"}),
-                hide_index=True, use_container_width=True, height=min(395, 38 + 35 * len(recentes)),
-                column_config={"Município / ente": st.column_config.TextColumn(width="medium"),
-                               "Valor total": st.column_config.TextColumn(width="medium")})
-            st.button("Abrir histórico completo", key="atalho_historico_layout", use_container_width=True,
-                      on_click=ir_para_pagina_layout, args=("Histórico",))
-    with st.expander("Todos os valores por município / ente"):
-        tabela = agrupado[["Município / ente", "Valor em reais", "Relatórios"]].rename(columns={"Valor em reais": "Valor total"})
-        st.dataframe(tabela, hide_index=True, use_container_width=True, height=min(500, 38 + 35 * len(tabela)))
-        st.download_button("Exportar valores por município (CSV)",
-                           tabela.to_csv(index=False, sep=";").encode("utf-8-sig"),
-                           "faturamento_por_municipio.csv")
+                st.caption(f"Os {len(visivel)} maiores valores de {len(agrupado)} municípios / entes. Os totais incluem todos os resultados filtrados.")
+        with st.expander("Consultar valores de todos os municípios"):
+            tabela = agrupado[["Município / ente", "Valor em reais", "Relatórios"]].rename(columns={"Valor em reais": "Valor bruto"})
+            st.dataframe(tabela, hide_index=True, use_container_width=True, height=min(480, 38+35*len(tabela)))
+            st.download_button("Exportar valores (CSV)",
+                               tabela.to_csv(index=False, sep=";").encode("utf-8-sig"),
+                               "faturamento_por_municipio.csv")
+
+    # A seção de histórico não compete visualmente com o gráfico.
+    with st.container(border=True):
+        st.subheader("Últimos lançamentos")
+        recentes = dados.sort_values("data", ascending=False, kind="stable").head(5).copy()
+        recentes["valor_total"] = recentes["valor_total"].map(formatar_moeda)
+        st.dataframe(recentes[["municipio", "competencia", "parte", "valor_total"]].rename(columns={
+            "municipio": "Município / ente", "competencia": "Competência",
+            "parte": "Parte", "valor_total": "Valor bruto"}),
+            hide_index=True, use_container_width=True, height=min(220, 38 + 35*len(recentes)),
+            column_config={"Município / ente": st.column_config.TextColumn(width="medium")})
+        st.button("Consultar histórico completo", key="atalho_historico_layout", use_container_width=True,
+                  on_click=ir_para_pagina_layout, args=("Histórico",))
 
 
 aplicar_layout()
