@@ -16,7 +16,7 @@ from openpyxl.utils import get_column_letter
 # CONFIGURAÇÃO
 # ============================================================
 NOME_SISTEMA = "Sistema de Validação e Faturamento Médico"
-VERSAO = "5.8-2027"
+VERSAO = "5.9-2027"
 PARSER_VERSION = "3.21-leitura-desconto"
 
 st.set_page_config(page_title=NOME_SISTEMA, page_icon="📊", layout="wide")
@@ -3499,6 +3499,293 @@ def render_validacao():
                                   base_desc=base_desc)
 
 # ============================================================
+# CONFERÊNCIA RÁPIDA — SOMENTE NOMES E CRMS
+# ============================================================
+def texto_cadastro_rapido(valor):
+    if valor is None or pd.isna(valor):
+        return ""
+    return str(valor).strip()
+
+
+def colunas_cadastro_rapido(linha):
+    """Reconhece o cabeçalho cadastral sem depender das colunas financeiras."""
+    nomes = [normalizar_texto(v) for v in linha]
+    rotulos_nome = {
+        "profissional", "profissionais", "profissional medico", "profissionais medicos",
+        "nome", "nome completo", "nome profissional", "nome do profissional",
+        "nome do profissional medico", "nome medico", "nome do medico", "nome do a medico a",
+        "medico", "medica", "medicos", "medico a", "nome do medico a",
+        "medico responsavel", "nome do profissional de saude", "nome dos profissionais",
+        "nome dos profissionais medicos", "nome do a profissional"
+    }
+    rotulos_crm = {
+        "crm", "crm uf", "uf crm", "crm mg", "n crm", "no crm", "numero crm",
+        "numero do crm", "registro crm", "registro no crm", "crm do profissional"
+    }
+    nome = next((i for i, v in enumerate(nomes) if v in rotulos_nome), None)
+    if nome is None:
+        nome = next((i for i, v in enumerate(nomes)
+                     if "profission" in v and not any(t in v for t in
+                         ("quant", "qtd", "numero", "total", "valor", "crm", "codigo"))), None)
+    crm = next((i for i, v in enumerate(nomes)
+                if v in rotulos_crm or v.startswith("crm ")), None)
+    return nome, crm
+
+
+def linha_administrativa_cadastro(nome):
+    """Ignora rótulos de totais, rodapés e entidades, não pessoas cadastradas."""
+    n = normalizar_texto(nome)
+    prefixos = (
+        "total", "subtotal", "soma", "qtd total", "quantidade total", "valor total",
+        "relatorio", "servicos medicos", "competencia", "municipio", "consolidado",
+        "clinica", "empresa", "prestador", "desconto", "retencao", "imposto", "iss", "inss",
+        "assinatura", "carimbo", "responsavel pelo relatorio", "responsavel tecnico",
+        "observacao", "observacoes", "secretaria municipal", "data de emissao",
+    )
+    return any(n == p or n.startswith(p + " ") for p in prefixos)
+
+
+def ler_cadastros_rapido(arquivo_bytes, nome_arquivo):
+    """Lê exclusivamente as duas colunas necessárias, inclusive CRM vazio/inválido."""
+    registros, diagnosticos = [], []
+    agrupados = {}
+    engine = engine_planilha_por_nome(nome_arquivo)
+    try:
+        with pd.ExcelFile(io.BytesIO(arquivo_bytes), engine=engine) as excel:
+            for aba in excel.sheet_names:
+                try:
+                    planilha = excel.parse(sheet_name=aba, header=None, dtype=object)
+                except Exception as erro:
+                    diagnosticos.append({"Arquivo": nome_arquivo, "Aba": aba,
+                                         "Situação": f"Não foi possível ler: {erro}"})
+                    continue
+                if planilha.empty:
+                    diagnosticos.append({"Arquivo": nome_arquivo, "Aba": aba, "Situação": "Aba vazia"})
+                    continue
+                coluna_nome = coluna_crm = None
+                achou_cabecalho = False
+                quantidade = 0
+                for numero, linha in enumerate(planilha.itertuples(index=False, name=None), start=1):
+                    # Os modelos podem repetir cabeçalhos ou mudar a ordem das colunas.
+                    nc, cc = colunas_cadastro_rapido(linha)
+                    if nc is not None and cc is not None:
+                        coluna_nome, coluna_crm = nc, cc
+                        achou_cabecalho = True
+                        continue
+                    if coluna_nome is None or coluna_crm is None:
+                        continue
+                    nome = texto_cadastro_rapido(linha[coluna_nome])
+                    crm = limpar_crm(linha[coluna_crm])
+                    if not nome and not crm:
+                        continue
+                    if linha_administrativa_cadastro(nome):
+                        continue
+                    # Ignora linhas decorativas vazias/pontuação. CRM preenchido,
+                    # ainda que inválido, deve ser mantido para conferência.
+                    if not crm and not re.search(r"[A-Za-z]", normalizar_texto(nome)):
+                        continue
+                    if normalizar_texto(nome) in ("profissional", "profissionais", "nome completo", "nome") and not crm:
+                        continue
+                    quantidade += 1
+                    chave = (aba, nome, crm)
+                    if chave not in agrupados:
+                        agrupados[chave] = {"Profissional": nome, "CRM": crm,
+                                            "Arquivo": nome_arquivo, "Aba": aba,
+                                            "_linhas": []}
+                    agrupados[chave]["_linhas"].append(str(numero))
+                if not achou_cabecalho:
+                    diagnosticos.append({"Arquivo": nome_arquivo, "Aba": aba,
+                                         "Situação": "Cabeçalho de nome e CRM não identificado"})
+                elif not quantidade:
+                    diagnosticos.append({"Arquivo": nome_arquivo, "Aba": aba,
+                                         "Situação": "Nenhum cadastro identificado"})
+    except ImportError as erro:
+        if engine == "odf":
+            raise RuntimeError("Para abrir ODS, adicione 'odfpy' ao requirements.txt.") from erro
+        raise
+    for r in agrupados.values():
+        linhas = ", ".join(r.pop("_linhas"))
+        registros.append({**r, "Linhas": linhas})
+    return registros, diagnosticos
+
+
+def auditar_cadastros_rapido(registros, base):
+    """Compara nomes e números do relatório com a base interna, sem corrigir a origem."""
+    from collections import defaultdict
+    por_nome, por_crm = defaultdict(set), defaultdict(set)
+    for b in base.to_dict("records"):
+        nome, crm = texto_cadastro_rapido(b.get("Profissional")), limpar_crm(b.get("CRM"))
+        if nome and crm and crm_valido(crm):
+            por_nome[normalizar_texto(nome)].add((nome, crm))
+            por_crm[chave_crm(crm)].add((nome, crm))
+
+    def referencia(valores, indice):
+        return " / ".join(sorted({v[indice] for v in valores if v[indice]}))
+
+    resultados = []
+    for r in registros:
+        nome, crm = texto_cadastro_rapido(r["Profissional"]), limpar_crm(r["CRM"])
+        n, c = normalizar_texto(nome), chave_crm(crm)
+        nomes = por_nome.get(n, set())
+        crms = por_crm.get(c, set()) if crm_valido(crm) else set()
+        coincidentes = {b for b in crms if normalizar_texto(b[0]) == n} if n else set()
+        if not nome or not n:
+            situacao = "Nome ausente"
+            ref = crms
+        elif not crm:
+            situacao = "CRM ausente"
+            ref = nomes
+        elif not crm_valido(crm):
+            situacao = "CRM inválido"
+            ref = nomes
+        elif coincidentes:
+            situacao = "Coincidente na base"
+            ref = coincidentes
+        elif nomes and crms:
+            situacao = "Nome e CRM em conflito"
+            ref = nomes | crms
+        elif crms:
+            situacao = "Nome divergente para CRM"
+            ref = crms
+        elif nomes:
+            situacao = "CRM divergente para nome"
+            ref = nomes
+        else:
+            situacao = "Não localizado na base"
+            ref = set()
+        # Quando nome e CRM apontam para pessoas diferentes, separa claramente
+        # a referência pelo CRM informado da referência pelo nome informado.
+        if situacao == "Nome e CRM em conflito":
+            nome_ref = "CRM informado: " + referencia(crms, 0)
+            crm_ref = "Nome informado: " + referencia(nomes, 1)
+        else:
+            nome_ref = referencia(ref, 0)
+            crm_ref = referencia(ref, 1)
+        resultados.append({
+            "Situação": situacao,
+            "Nome no relatório": nome or "Não preenchido",
+            "CRM no relatório": crm or "Não preenchido",
+            "Nome na base": nome_ref or "—",
+            "CRM na base": crm_ref or "—",
+            "Arquivo": r["Arquivo"],
+            "Aba": r["Aba"],
+            "Linhas": r["Linhas"],
+        })
+    return pd.DataFrame(resultados, columns=[
+        "Situação", "Nome no relatório", "CRM no relatório", "Nome na base",
+        "CRM na base", "Arquivo", "Aba", "Linhas"
+    ])
+
+
+def render_conferencia_crm_rapida():
+    st.title("Conferência rápida de nomes e CRMs")
+    st.caption("Anexe os relatórios para comparar os cadastros com a base interna, sem lançar valores.")
+    arquivos = st.file_uploader("Anexar relatórios", type=["xlsx", "xlsm", "ods"],
+                               accept_multiple_files=True, key="arquivos_crm_rapido")
+    if not arquivos:
+        st.session_state.pop("cache_crm_rapido_2027", None)
+        return
+    try:
+        base = carregar_base_medicos()
+        if base.empty or not (base["nome_chave"].ne("") & base["CRM"].map(crm_valido)).any():
+            st.error("A base de médicos não contém cadastros válidos. Não é possível conferir os nomes e CRMs.")
+            return
+    except Exception as erro:
+        st.error(f"Não foi possível carregar a base de médicos: {erro}")
+        return
+
+    # Cache só nesta sessão e só com os cadastros extraídos; não armazena
+    # os bytes de relatórios no cache nem chama o Apps Script.
+    anterior = st.session_state.get("cache_crm_rapido_2027", {})
+    atual, registros, diagnosticos = {}, [], []
+    vistos = set()
+    with st.spinner("Identificando nomes e CRMs..."):
+        for arquivo in arquivos:
+            dados = arquivo.getvalue()
+            chave = (arquivo.name, hashlib.sha256(dados).hexdigest())
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            try:
+                resultado = anterior.get(chave)
+                if resultado is None:
+                    resultado = ler_cadastros_rapido(dados, arquivo.name)
+                atual[chave] = resultado
+                registros.extend(resultado[0])
+                diagnosticos.extend(resultado[1])
+            except Exception as erro:
+                diagnosticos.append({"Arquivo": arquivo.name, "Aba": "—",
+                                     "Situação": f"Não foi possível ler: {erro}"})
+    st.session_state["cache_crm_rapido_2027"] = atual
+
+    if diagnosticos:
+        st.warning(f"{len(diagnosticos)} aba(s) ou arquivo(s) sem conferência. Confira os detalhes abaixo.")
+        with st.expander("Abas e arquivos não conferidos"):
+            st.dataframe(pd.DataFrame(diagnosticos), hide_index=True, use_container_width=True)
+    if not registros:
+        st.info("Nenhum nome ou CRM foi identificado. Confira os cabeçalhos das planilhas.")
+        return
+
+    resultado = auditar_cadastros_rapido(registros, base)
+    corretos = resultado["Situação"].eq("Coincidente na base")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Cadastros identificados", len(resultado))
+    c2.metric("Corretos na base", int(corretos.sum()))
+    c3.metric("Para conferir", int((~corretos).sum()))
+    if corretos.all() and not diagnosticos:
+        st.success("Todos os cadastros identificados coincidem com a base interna.")
+    elif not corretos.all():
+        st.warning("Verifique as divergências e os cadastros não localizados antes de lançar.")
+
+    c1, c2, c3 = st.columns([1.5, 1, 1.2])
+    busca = c1.text_input("Pesquisar nome ou CRM", placeholder="Nome, parte do nome ou CRM", key="busca_crm_rapido")
+    filtro = c2.selectbox("Exibir", ["Todos", "Somente para conferir", "Somente corretos"], key="situacao_crm_rapido")
+    arquivos_opcoes = sorted(resultado["Arquivo"].unique())
+    # Inclui todas as origens e permite limitar a visualização sem refazer leitura.
+    arquivo_sel = c3.selectbox("Arquivo", ["Todos"] + arquivos_opcoes, key="origem_crm_rapido_" +
+                               hashlib.sha256(json.dumps(arquivos_opcoes, ensure_ascii=False).encode()).hexdigest()[:10])
+
+    filtrado = resultado
+    if filtro == "Somente para conferir":
+        filtrado = filtrado[~corretos]
+    elif filtro == "Somente corretos":
+        filtrado = filtrado[corretos]
+    if arquivo_sel != "Todos":
+        filtrado = filtrado[filtrado["Arquivo"].eq(arquivo_sel)]
+    q = normalizar_texto(busca)
+    if q:
+        numero = chave_crm(busca)
+        def corresponde(r):
+            nomes = [r["Nome no relatório"], r["Nome na base"]]
+            crms = [r["CRM no relatório"], r["CRM na base"]]
+            return (any(q in normalizar_texto(v) for v in nomes + crms) or
+                    bool(numero and any(numero in chave_crm(v) for v in crms)))
+        if not filtrado.empty:
+            filtrado = filtrado[filtrado.apply(corresponde, axis=1)]
+    filtrado = (filtrado.assign(_correto=filtrado["Situação"].eq("Coincidente na base"))
+               .sort_values(["_correto", "Arquivo", "Nome no relatório"], kind="stable")
+               .drop(columns="_correto"))
+    st.caption(f"Exibindo {len(filtrado)} de {len(resultado)} cadastros. Repetições na mesma aba foram agrupadas.")
+    if filtrado.empty:
+        st.info("Nenhum cadastro encontrado para os filtros selecionados.")
+    else:
+        st.dataframe(filtrado, hide_index=True, use_container_width=True,
+                     height=min(550, 38 + 35 * len(filtrado)),
+                     column_config={
+                         "Situação": st.column_config.TextColumn(width="medium"),
+                         "Nome no relatório": st.column_config.TextColumn(width="large"),
+                         "CRM no relatório": st.column_config.TextColumn(width="small"),
+                         "Nome na base": st.column_config.TextColumn(width="large"),
+                         "CRM na base": st.column_config.TextColumn(width="medium"),
+                     })
+    pendencias = resultado[~corretos]
+    if not pendencias.empty:
+        st.download_button("Baixar divergências de nome e CRM", csv_inconsistencias(pendencias),
+                           "divergencias_nomes_crm.csv", "text/csv", key="baixar_crm_rapido")
+    st.caption("Conferência apenas da base interna. Não consulta o CRM oficial nem registra relatórios no Google Sheets.")
+
+
+# ============================================================
 # LAYOUT E PAINEL DE ACOMPANHAMENTO
 # ============================================================
 def aplicar_layout():
@@ -3674,12 +3961,13 @@ aplicar_layout()
 exigir_login()
 st.sidebar.markdown('<div class="brand"><div class="brand-title">Faturamento Médico</div><div class="brand-subtitle">ICISMEP · SERMEP | 2027</div></div>',unsafe_allow_html=True)
 st.sidebar.caption(f'{usuario_logado_nome()} · {usuario_logado_perfil()}')
-menu=st.sidebar.radio("Navegação",["Painel inicial","Validar relatórios","Histórico","Base cadastral","Pesquisa de profissionais"])
+menu=st.sidebar.radio("Navegação",["Painel inicial","Conferência rápida de CRM","Validar relatórios","Histórico","Base cadastral","Pesquisa de profissionais"])
 st.sidebar.divider()
 if st.sidebar.button("Sair",use_container_width=True): fazer_logout()
 st.sidebar.caption(f"Versão {VERSAO}")
 if aviso:=st.session_state.pop("aviso_2027",None): st.success(aviso)
 if menu=="Painel inicial": render_painel()
+elif menu=="Conferência rápida de CRM": render_conferencia_crm_rapida()
 elif menu=="Validar relatórios": render_validacao()
 elif menu=="Histórico": render_historico()
 elif menu=="Pesquisa de profissionais": render_pesquisa_medicos()
